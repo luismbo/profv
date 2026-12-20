@@ -6,13 +6,14 @@ use crate::markers::{self, Markers};
 use crate::sandwich::Sandwich;
 use crate::stack::StackChart;
 use crate::system::Request;
-use crate::tables::{Callers, Choose, Cursor, FunctionList, Picker};
+use crate::tables::{Callers, Choose, FunctionList, Picker};
 use crate::timeline::Timeline;
-use crate::tree::{Snapshot, TreeView};
 use model::commands::{self, Command, Group, MAIN_MENU, Place, TRANSFORM_MENU};
+use model::cursor::Cursor;
 use model::state::{Selection, State};
 use model::text::count_text;
-use model::view::{Transform, matches};
+use model::treeview::{Snapshot, TreeView};
+use model::view::matches;
 use model::{FuncId, NodeId};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -941,23 +942,10 @@ impl App {
                 self.message = "There are no call nodes in this view".into();
                 return;
             }
-            Command::FocusNode => Transform::FocusNode { path: path.clone(), inverted },
-            Command::MergeNode if inverted => {
-                self.message = "Call nodes can't be merged in an inverted tree".into();
-                return;
-            }
-            Command::MergeNode => Transform::MergeNode(path.clone()),
-            Command::FocusFunction => Transform::FocusFunction(func),
-            Command::MergeFunction => Transform::MergeFunction(func),
-            Command::DropFunction => Transform::DropFunction(func),
-            Command::CollapseSubtree => Transform::CollapseSubtree(func),
-            Command::CollapseRecursion => Transform::CollapseRecursion(func),
-            Command::CollapseDirectRecursion => Transform::CollapseDirectRecursion(func),
-            _ => match self.state.collapse_group(func) {
-                Some(transform) => transform,
-                None => {
-                    let label = &self.state.profile.group_label;
-                    self.message = format!("{} has no {label}", self.state.label(func));
+            _ => match self.state.transform_for(command, func, path, inverted) {
+                Ok(transform) => transform,
+                Err(message) => {
+                    self.message = message;
                     return;
                 }
             },

@@ -3,9 +3,10 @@
 use crate::app::{App, Ask, Panel};
 use crate::markers::{self, Lane};
 use crate::sandwich::Sandwich;
-use crate::tables::{Callers, Cursor, Picker, Relation, Sort};
+use crate::tables::{Callers, Picker, Relation, Sort};
 use crate::timeline::ticks;
 use model::commands::{Command, Group, Place};
+use model::cursor::Cursor;
 use model::layout::activity;
 use model::stats::neighbors;
 use model::text::{count_text, time_text, unit_name};

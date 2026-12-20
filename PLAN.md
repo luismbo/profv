@@ -142,6 +142,17 @@ pinned, and code that uses it stays in the `gui` crate.
    transform takes 5 s. Most could be applied to each stack from the result
    for its prefix, as views without transforms are, instead of to whole stacks.
 4. **GUI.** The views above, over the core that the TUI proved.
+   Begun on 2026-12-20: `PROG gui FILE` opens a window with the timeline and
+   the call tree. It has the range selection and zoom, breadcrumbs, filter,
+   inversion, the menu of transforms, the keys of the TUI, and light and dark
+   colors as the desktop has. Still to do: the flame graph, stack chart,
+   markers, function list, sidebar, tooltips, and hiding tracks.
+   `gui-bench FILE` replaces the prototype: it uses the window and times it. In
+   a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
+   selecting time, and 21 ms when moving in the tree, as that draws the graph
+   of the thread again. The window takes 450 to 550 ms to show, and uses no CPU
+   when idle. Pauses of 200 ms every 30 frames or so remain, even with 535
+   samples. Tests use the window without a screen, and can draw pictures of it.
 5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,
    source and assembly; opening a profile in the Firefox Profiler's web page.
 

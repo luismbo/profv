@@ -1,0 +1,142 @@
+//! The menu of a call node.
+
+use crate::theme::Theme;
+use crate::viewer::Viewer;
+use gpui::{Context, Pixels, Point, anchored, deferred, div, prelude::*, px};
+use model::commands::{Command, MAIN_MENU, TRANSFORM_MENU};
+
+pub struct Menu {
+    pub position: Point<Pixels>,
+}
+
+/// What the Firefox Profiler calls each transform.
+const TRANSFORMS: &[(Command, &str)] = &[
+    (Command::MergeFunction, "Merge function"),
+    (Command::MergeNode, "Merge node only"),
+    (Command::FocusFunction, "Focus on function"),
+    (Command::FocusNode, "Focus on subtree only"),
+    (Command::CollapseSubtree, "Collapse function"),
+    (Command::CollapseGroup, "Collapse"),
+    (Command::CollapseRecursion, "Collapse recursion"),
+    (Command::CollapseDirectRecursion, "Collapse direct recursion only"),
+    (Command::DropFunction, "Drop samples with this function"),
+];
+
+pub fn is_transform(command: Command) -> bool {
+    TRANSFORMS.iter().any(|(transform, _)| *transform == command)
+}
+
+/// The first key of `command`.
+fn key_of(command: Command) -> &'static str {
+    let items = MAIN_MENU.iter().chain(TRANSFORM_MENU).flat_map(|group| group.items);
+    let mut items = items.filter(|item| item.command == command);
+    items.next().map_or("", |item| item.keys[0])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Run(Command),
+    CopyStack,
+}
+
+impl Viewer {
+    pub fn open_menu(&mut self, position: Point<Pixels>) {
+        self.menu = Some(Menu { position });
+    }
+
+    /// The parts of the menu, each with its items. Transforms that would do
+    /// nothing are left out.
+    fn menu_items(&self) -> Vec<Vec<(Action, String)>> {
+        let Some(row) = self.tree.selected() else { return Vec::new() };
+        let func = &self.state.profile.funcs[row.func as usize];
+        let nodes = &self.state.view.nodes;
+        let (mut recursive, mut direct) = (false, false);
+        for id in 0..nodes.len() as u32 {
+            if nodes.get(id).item != row.func || recursive && direct {
+                continue;
+            }
+            let mut next = nodes.get(id).prefix;
+            direct |= next.is_some_and(|caller| nodes.get(caller).item == row.func);
+            while let Some(caller) = next {
+                recursive |= nodes.get(caller).item == row.func;
+                next = nodes.get(caller).prefix.filter(|_| !recursive);
+            }
+        }
+        let transforms = TRANSFORMS.iter().filter_map(|(command, text)| {
+            let text = match command {
+                Command::CollapseGroup => format!("{text} {}", func.group.as_ref()?),
+                Command::CollapseRecursion if !recursive => return None,
+                Command::CollapseDirectRecursion if !direct => return None,
+                Command::MergeNode if self.tree.is_inverted() => return None,
+                _ => text.to_string(),
+            };
+            Some((Action::Run(*command), text))
+        });
+        vec![
+            transforms.collect(),
+            vec![(Action::Run(Command::ExpandAll), "Expand all".into())],
+            vec![
+                (Action::Run(Command::CopyName), "Copy function name".into()),
+                (Action::CopyStack, "Copy stack".into()),
+            ],
+        ]
+    }
+
+    pub fn render_menu(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let menu = self.menu.as_ref()?;
+        let mut list = div()
+            .id("menu")
+            .occlude()
+            .min_w(px(160.0))
+            .max_w(px(600.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme.menu_border)
+            .bg(theme.menu)
+            .shadow_lg()
+            .text_size(px(12.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+        for (part, items) in self.menu_items().into_iter().enumerate() {
+            if part > 0 {
+                list = list.child(div().my(px(6.0)).h(px(1.0)).bg(theme.border));
+            }
+            let (hovered, hovered_text) = (theme.focused_row, theme.focused_text);
+            for (i, (action, text)) in items.into_iter().enumerate() {
+                let key = match action {
+                    Action::Run(command) => key_of(command),
+                    Action::CopyStack => "",
+                };
+                let item = div()
+                    .id(("menu-item", part * 100 + i))
+                    .flex()
+                    .justify_between()
+                    .gap(px(30.0))
+                    .px(px(12.0))
+                    .py(px(2.0))
+                    .whitespace_nowrap()
+                    .hover(move |this| this.bg(hovered).text_color(hovered_text))
+                    .child(div().truncate().child(text))
+                    .child(div().flex_none().opacity(0.7).child(key))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu = None;
+                        match action {
+                            Action::Run(command) => this.run(command, window, cx),
+                            Action::CopyStack => this.copy_stack(cx),
+                        }
+                        cx.notify();
+                    }));
+                list = list.child(item);
+            }
+        }
+        let place = anchored().position(menu.position).snap_to_window_with_margin(px(4.0));
+        Some(deferred(place.child(list)).with_priority(1))
+    }
+}

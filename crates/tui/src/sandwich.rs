@@ -2,7 +2,7 @@
 //! another below, with all of its calls merged.
 
 use crate::flame::{Cell, FlameGraph, Graph};
-use crate::tables::Cursor;
+use model::cursor::Cursor;
 use model::state::State;
 use model::stats::{self, Merged};
 use model::{FuncId, NodeId};

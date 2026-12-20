@@ -1,11 +1,11 @@
 //! The flame graph: which box is selected, what it is zoomed into, and the
 //! cells of each box.
 
-use crate::tree::transformed_path;
 use model::layout::Chart;
 use model::state::State;
 use model::stats::Merged;
 use model::tree::CallTree;
+use model::treeview::transformed_path;
 use model::view::{Transform, View};
 use model::{FuncId, NodeId};
 use std::ops::Range;

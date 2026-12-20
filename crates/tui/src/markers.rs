@@ -1,6 +1,6 @@
 //! Markers, such as garbage collections, in a chart and in a table.
 
-use crate::tables::Cursor;
+use model::cursor::Cursor;
 use model::state::State;
 use model::view::matches;
 use model::{Marker, MarkerKind, Profile};

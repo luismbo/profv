@@ -3,6 +3,7 @@
 
 use model::layout::{activity, pauses};
 use model::state::State;
+use model::text::round_times;
 use model::{NodeId, Profile};
 use ratatui::layout::Rect;
 use std::ops::Range;
@@ -265,20 +266,15 @@ pub fn ticks(range: &Range<f64>, columns: usize) -> Vec<(usize, String)> {
     if length <= 0.0 || columns == 0 {
         return Vec::new();
     }
-    // The least of 1, 2, 5, 10, 20... with room for its labels.
-    let least = length / columns as f64 * 12.0;
-    let power = 10f64.powf(least.log10().floor());
-    let step = [1.0, 2.0, 5.0, 10.0].map(|n| n * power).into_iter().find(|s| *s >= least);
-    let step = step.unwrap_or(10.0 * power);
+    let (times, step) = round_times(range, length / columns as f64 * 12.0);
     let (scale, unit) = match range.end {
         end if end >= 1000.0 => (1000.0, "s"),
         end if end >= 1.0 => (1.0, "ms"),
         _ => (1e-3, "µs"),
     };
     let digits = (-(step / scale * 1.000001).log10().floor()).max(0.0) as usize;
-    let first = (range.start / step - 1e-9).ceil() as i64;
-    (first..)
-        .map(|i| i as f64 * step)
+    times
+        .into_iter()
         .map(|time| (((time - range.start) / length * columns as f64) as usize, time))
         .take_while(|(column, _)| *column < columns)
         .map(|(column, time)| (column, format!("{:.digits$} {unit}", time / scale)))

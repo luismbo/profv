@@ -9,4 +9,18 @@ publish.workspace = true
 [dependencies]
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+formats = { path = "../formats" }
 model = { path = "../model" }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+gpui_renderer_wgpu = "=0.3.0"
+
+[[bin]]
+name = "prof-gui"
+path = "src/main.rs"
+
+[[bin]]
+name = "gui-bench"
+path = "src/bench.rs"

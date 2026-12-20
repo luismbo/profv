@@ -1,0 +1,924 @@
+//! The window of a profile: what it shows, and what keys and the mouse do.
+
+use crate::input::{InputEvent, TextInput};
+use crate::menu::{self, Menu};
+use crate::paint::{SCROLL_BAR, scroll_thumb, scrolled_at};
+use crate::theme::{FONT_SIZE, ROW, Theme, font_name};
+use crate::timeline::{Highlight, RULER, Spot, Timeline};
+use gpui::{
+    Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, canvas, div,
+    prelude::*, px,
+};
+use model::commands::{Command, MAIN_MENU, Place, TRANSFORM_MENU, find};
+use model::state::{Selection, State};
+use model::text::{brief_length, count_text};
+use model::treeview::{Snapshot, TreeView};
+use model::{FuncId, Profile};
+
+const SPLITTER: f32 = 5.0;
+
+/// What moving the mouse does while its button is pressed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Drag {
+    /// Select time from `time`. It may be only a click, until the mouse moves.
+    Select {
+        from: Point<Pixels>,
+        time: f64,
+        moved: bool,
+    },
+    Start,
+    End,
+    /// Move the selection, whose start is `offset` before the mouse.
+    Grip {
+        offset: f64,
+    },
+    /// Change the height of the timeline, whose end is `offset` after the mouse.
+    Splitter {
+        offset: f32,
+    },
+    /// Scroll the tracks, or the tree, with the mouse `offset` after the start
+    /// of the thumb.
+    Tracks {
+        offset: f32,
+    },
+    Tree {
+        offset: f32,
+    },
+}
+
+pub struct Viewer {
+    pub state: State,
+    pub tree: TreeView,
+    pub timeline: Timeline,
+    pub filter: Entity<TextInput>,
+    pub focus: FocusHandle,
+    /// What was expanded and selected when the user last changed that.
+    kept: Option<Snapshot>,
+    /// What the tree had before each transform.
+    history: Vec<Snapshot>,
+    /// Whether the samples to show changed since the tree was made.
+    stale: bool,
+    pub list: UniformListScrollHandle,
+    /// How many pixels of the names are to the left of those shown.
+    pub scrolled_x: f32,
+    highlight: Option<Highlight>,
+    /// What `highlight` is of.
+    highlighted: (u64, Vec<FuncId>, bool),
+    highlights: u64,
+    pub drag: Option<Drag>,
+    pub menu: Option<Menu>,
+    pub message: Option<String>,
+    /// If the user changed it.
+    timeline_height: Option<f32>,
+    font: SharedString,
+    /// What the file is called.
+    title: SharedString,
+}
+
+/// Threads to show at first: the first that did something.
+fn first_thread(timeline: &Timeline, profile: &Profile) -> Vec<usize> {
+    let mut tracks = timeline.tracks.iter().map(|track| track.thread);
+    match tracks.find(|&thread| profile.threads[thread].total() > 0.0) {
+        Some(thread) => vec![thread],
+        None => (0..profile.threads.len()).collect(),
+    }
+}
+
+impl Viewer {
+    pub fn new(
+        mut state: State,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let filter = cx.new(|cx| TextInput::new("Enter filter terms (/)", cx));
+        cx.subscribe_in(&filter, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => this.filter_changed(cx),
+            InputEvent::Done => window.focus(&this.focus, cx),
+        })
+        .detach();
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        let timeline = Timeline::new(&state.profile);
+        let threads = first_thread(&timeline, &state.profile);
+        state.select(Selection { threads, range: None });
+        let tree = TreeView::new(&state, false);
+        let warnings = &state.profile.warnings;
+        Viewer {
+            message: (!warnings.is_empty()).then(|| warnings.join(" ")),
+            state,
+            tree,
+            timeline,
+            filter,
+            focus,
+            kept: None,
+            history: Vec::new(),
+            stale: false,
+            list: UniformListScrollHandle::new(),
+            scrolled_x: 0.0,
+            highlight: None,
+            highlighted: (0, Vec::new(), false),
+            highlights: 0,
+            drag: None,
+            menu: None,
+            timeline_height: None,
+            font: font_name(cx),
+            title: title.into(),
+        }
+    }
+
+    // What is shown
+
+    /// Show the samples selected, if that changed.
+    pub fn refresh(&mut self) {
+        if self.stale {
+            self.show_threads(self.state.selection().threads.clone());
+        }
+    }
+
+    /// Show the samples of `threads`, in the time selected.
+    fn show_threads(&mut self, threads: Vec<usize>) {
+        self.stale = false;
+        let kept = self.kept.take().unwrap_or_else(|| self.tree.snapshot());
+        let other_threads = threads != self.state.selection().threads;
+        self.state.select(Selection { threads, range: self.timeline.shown() });
+        self.tree.restore(&self.state, &kept);
+        self.kept = Some(kept);
+        if !self.tree.rows.iter().any(|row| row.expanded) && !self.tree.is_inverted() {
+            // It has nothing in common with what was shown.
+            self.tree = TreeView::new(&self.state, false);
+            if other_threads {
+                self.kept = None;
+            }
+        }
+    }
+
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh();
+        let text = self.filter.read(cx).text().trim().to_owned();
+        let kept = self.kept.take().unwrap_or_else(|| self.tree.snapshot());
+        self.state.set_filter((!text.is_empty()).then_some(text));
+        self.tree.restore(&self.state, &kept);
+        self.kept = Some(kept);
+        cx.notify();
+    }
+
+    fn transform(&mut self, command: Command) {
+        let Some(func) = self.tree.selected().map(|row| row.func) else { return };
+        let (path, inverted) = (self.tree.selected_path(), self.tree.is_inverted());
+        let transform = match self.state.transform_for(command, func, &path, inverted) {
+            Ok(transform) => transform,
+            Err(message) => {
+                self.message = Some(message);
+                return;
+            }
+        };
+        let before = self.tree.snapshot();
+        let after = before.transformed(&self.state, &transform);
+        self.state.push_transform(transform);
+        self.history.push(before);
+        self.tree.restore(&self.state, &after);
+        self.kept = None;
+        self.show_selected();
+    }
+
+    /// Undo all transforms but the first `count`.
+    fn undo_transforms(&mut self, count: usize) {
+        if count < self.history.len() {
+            let before = self.history.swap_remove(count);
+            self.history.truncate(count);
+            self.state.truncate_transforms(count);
+            self.tree.restore(&self.state, &before);
+            self.kept = None;
+            self.show_selected();
+        }
+    }
+
+    fn invert(&mut self) {
+        let func = self.tree.selected().map(|row| row.func);
+        self.tree = TreeView::new(&self.state, !self.tree.is_inverted());
+        if self.tree.is_inverted() {
+            let index = self.tree.rows.iter().position(|row| Some(row.func) == func);
+            self.tree.cursor.selected = index.unwrap_or(0);
+        }
+        self.kept = None;
+        self.scrolled_x = 0.0;
+        self.show_selected();
+    }
+
+    /// Tell apart the samples of the selected call node.
+    fn update_highlight(&mut self) {
+        let of = (self.state.version(), self.tree.selected_path(), self.tree.is_inverted());
+        let threads = &self.state.selection().threads;
+        let same = self.highlight.as_ref().is_some_and(|h| h.threads == *threads);
+        if (self.highlight.is_none() || !same || of != self.highlighted) && !of.1.is_empty() {
+            self.highlights += 1;
+            self.highlight = Some(Highlight {
+                id: self.highlights,
+                threads: threads.clone(),
+                nodes: self.state.nodes_below(&of.1, of.2),
+            });
+        } else if of.1.is_empty() {
+            self.highlight = None;
+        }
+        self.highlighted = of;
+    }
+
+    // Commands
+
+    /// Scroll the tree to show the selected row.
+    fn show_selected(&mut self) {
+        self.list.scroll_to_item(self.tree.cursor.selected, ScrollStrategy::Nearest);
+        let width = self.names_width();
+        if let Some(row) = self.tree.selected() {
+            let start = row.depth as f32 * crate::tree::INDENT;
+            if start < self.scrolled_x || start > self.scrolled_x + (width - 150.0).max(20.0) {
+                self.scrolled_x = (start - 50.0).max(0.0);
+            }
+        }
+    }
+
+    pub fn names_width(&self) -> f32 {
+        let width = self.list.0.borrow().base_handle.bounds().size.width.as_f32();
+        (width - crate::tree::NAMES).max(0.0)
+    }
+
+    /// How many whole rows of the tree are shown.
+    fn page(&self) -> isize {
+        let height = self.list.0.borrow().base_handle.bounds().size.height;
+        ((height / ROW) as isize - 1).max(1)
+    }
+
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh();
+        self.message = None;
+        cx.notify();
+        let rows = self.tree.rows.len();
+        let cursor = &mut self.tree.cursor;
+        match command {
+            Command::Down => cursor.go(1, rows),
+            Command::Up => cursor.go(-1, rows),
+            Command::PageDown | Command::PageUp => {
+                let page = self.page() * if command == Command::PageUp { -1 } else { 1 };
+                self.tree.cursor.go(page, rows);
+            }
+            Command::First => cursor.selected = 0,
+            Command::Last => cursor.selected = rows.saturating_sub(1),
+            Command::Toggle => self.tree.toggle(&self.state),
+            Command::ExpandOrNext => self.tree.expand_or_next(&self.state),
+            Command::CollapseOrParent => self.tree.collapse_or_parent(&self.state),
+            Command::Parent => self.tree.go_to_parent(),
+            Command::CycleTree => self.message = Some(self.tree.cycle(&self.state).into()),
+            Command::ExpandAll => {
+                if self.tree.expand_all(&self.state) {
+                    self.message =
+                        Some("Too many nodes to expand: some are still collapsed".into());
+                }
+            }
+            Command::Invert => return self.invert(),
+            Command::Filter => {
+                window.focus(&self.filter.read(cx).focus.clone(), cx);
+                return self.filter.update(cx, |filter, cx| filter.select_all(cx));
+            }
+            Command::UndoTransform => {
+                return match self.history.len() {
+                    0 => self.message = Some("There are no transforms to undo".into()),
+                    count => self.undo_transforms(count - 1),
+                };
+            }
+            Command::CopyName => {
+                if let Some(row) = self.tree.selected() {
+                    let name = self.state.profile.funcs[row.func as usize].name.clone();
+                    self.message = Some(format!("Copied {name}"));
+                    cx.write_to_clipboard(ClipboardItem::new_string(name));
+                }
+                return;
+            }
+            _ if menu::is_transform(command) => return self.transform(command),
+            _ => return,
+        }
+        self.kept = None;
+        self.show_selected();
+    }
+
+    /// Copy the functions from the selected one to the outermost.
+    pub fn copy_stack(&mut self, cx: &mut Context<Self>) {
+        let mut path = self.tree.selected_path();
+        if !self.tree.is_inverted() {
+            path.reverse();
+        }
+        let names: Vec<&str> = path.iter().map(|&func| self.state.label(func)).collect();
+        self.message = Some(format!("Copied {}", count_text(names.len(), "function")));
+        cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+        cx.notify();
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        let key = key_name(&e.keystroke);
+        if key == "ESC" {
+            if self.menu.take().is_none() && self.timeline.selection.take().is_some() {
+                self.stale = true;
+            }
+            self.message = None;
+        } else {
+            self.menu = None;
+            let command = match key.as_str() {
+                "C-c" => Some(Command::CopyName),
+                "C-f" => Some(Command::Filter),
+                "C-q" | "C-w" => return window.remove_window(),
+                // That would close the window by mistake.
+                "q" => None,
+                key => find(MAIN_MENU, Place::CallTree, key)
+                    .or_else(|| find(TRANSFORM_MENU, Place::CallTree, key)),
+            };
+            let Some(command) = command else { return };
+            self.run(command, window, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // The mouse
+
+    fn on_timeline_down(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.menu = None;
+        let full = &self.state.profile.range;
+        let time = self.timeline.time_at(full, e.position.x);
+        self.drag = match self.timeline.spot(full, e.position) {
+            Spot::Start => Some(Drag::Start),
+            Spot::End => Some(Drag::End),
+            Spot::Grip => {
+                let start = self.timeline.selection.as_ref().map_or(time, |s| s.start);
+                Some(Drag::Grip { offset: time - start })
+            }
+            Spot::Graph(_) | Spot::Ruler => {
+                Some(Drag::Select { from: e.position, time, moved: false })
+            }
+            Spot::ScrollBar => {
+                let top = self.timeline.bounds.top() + px(RULER);
+                let shown = (self.timeline.bounds.size.height.as_f32() - RULER).max(0.0);
+                let at = (e.position.y - top).as_f32();
+                let content = self.timeline.content_height();
+                let thumb = scroll_thumb(shown, shown, content, self.timeline.scrolled);
+                thumb.map(|(start, length)| {
+                    let inside = at >= start && at < start + length;
+                    Drag::Tracks { offset: if inside { at - start } else { length / 2.0 } }
+                })
+            }
+            Spot::ZoomButton => {
+                self.timeline.zoom();
+                self.stale = true;
+                None
+            }
+            Spot::Label(track) => {
+                self.click_track(track, e.modifiers.control || e.modifiers.platform);
+                None
+            }
+            Spot::Nothing => None,
+        };
+        cx.notify();
+    }
+
+    /// Show the thread of `track`, or add or remove it if `several`.
+    fn click_track(&mut self, track: usize, several: bool) {
+        let thread = self.timeline.tracks[track].thread;
+        let mut threads = self.state.selection().threads.clone();
+        if !several {
+            threads = vec![thread];
+        } else if let Some(at) = threads.iter().position(|&t| t == thread) {
+            if threads.len() > 1 {
+                threads.remove(at);
+            }
+        } else {
+            threads.push(thread);
+            threads.sort();
+        }
+        if threads != self.state.selection().threads {
+            self.show_threads(threads);
+        }
+    }
+
+    /// Show what was running in a graph where it was clicked.
+    fn click_graph(&mut self, track: usize, time: f64, several: bool) {
+        self.click_track(track, several);
+        self.refresh();
+        let thread = &self.state.profile.threads[self.timeline.tracks[track].thread];
+        let node = thread.sample_at(time).and_then(|i| self.state.view.node(thread.stacks[i]));
+        if let Some(node) = node {
+            let mut path = self.state.view.nodes.items(node);
+            if self.tree.is_inverted() {
+                path.reverse();
+            }
+            self.tree.select_path(&self.state, &path);
+            self.kept = None;
+            self.show_selected();
+        }
+    }
+
+    fn on_drag(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else { return };
+        let timeline = &mut self.timeline;
+        let full = &self.state.profile.range;
+        let mouse = timeline.time_at(full, e.position.x);
+        let before = timeline.selection.clone();
+        timeline.mouse = Some(e.position);
+        match drag {
+            Drag::Select { from, time, moved } => {
+                if moved || (e.position.x - from.x).abs() >= px(3.0) {
+                    self.drag = Some(Drag::Select { from, time, moved: true });
+                    timeline.select(full, time, mouse);
+                }
+            }
+            Drag::Start | Drag::End => {
+                if let Some(selection) = before.clone() {
+                    // Past the other end, it is that one that moves.
+                    let fixed = if drag == Drag::Start { selection.end } else { selection.start };
+                    self.drag = Some(if mouse < fixed { Drag::Start } else { Drag::End });
+                    timeline.select(full, fixed, mouse);
+                    if timeline.selection.is_none() {
+                        timeline.selection = before.clone();
+                    }
+                }
+            }
+            Drag::Grip { offset } => {
+                timeline.move_selection(full, mouse - offset);
+            }
+            Drag::Splitter { offset } => {
+                let height = (e.position.y - timeline.bounds.top()).as_f32() + offset;
+                let most = window.viewport_size().height.as_f32() - 200.0;
+                self.timeline_height = Some(height.clamp(RULER + 20.0, most.max(RULER + 20.0)));
+            }
+            Drag::Tracks { offset } => {
+                let shown = (timeline.bounds.size.height.as_f32() - RULER).max(0.0);
+                let at = (e.position.y - timeline.bounds.top()).as_f32() - RULER - offset;
+                timeline.scroll_to(scrolled_at(at, shown, shown, timeline.content_height()));
+            }
+            Drag::Tree { offset } => self.scroll_tree(e.position, offset),
+        }
+        self.stale |= self.timeline.selection != before;
+        cx.notify();
+    }
+
+    fn on_drag_end(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(Drag::Select { time, moved: false, .. }) = self.drag.take() {
+            // It was a click.
+            let outside = |range: &std::ops::Range<f64>| !range.contains(&time);
+            if self.timeline.selection.as_ref().is_some_and(outside) {
+                self.timeline.selection = None;
+                self.stale = true;
+            } else if let Spot::Graph(track) =
+                self.timeline.spot(&self.state.profile.range, e.position)
+            {
+                self.click_graph(track, time, e.modifiers.control || e.modifiers.platform);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_timeline_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (_, dy) = scroll_delta(e);
+        self.timeline.scroll_to(self.timeline.scrolled - dy);
+        cx.notify();
+    }
+
+    fn tree_bounds(&self) -> Bounds<Pixels> {
+        self.list.0.borrow().base_handle.bounds()
+    }
+
+    fn scroll_tree(&mut self, position: Point<Pixels>, offset: f32) {
+        let bounds = self.tree_bounds();
+        let shown = bounds.size.height.as_f32();
+        let at = (position.y - bounds.top()).as_f32() - offset;
+        let content = self.tree.rows.len() as f32 * ROW.as_f32();
+        let handle = &self.list.0.borrow().base_handle;
+        let y = px(-scrolled_at(at, shown, shown, content));
+        handle.set_offset(gpui::point(handle.offset().x, y));
+    }
+
+    /// Start scrolling if the mouse is on the scroll bar of the tree.
+    pub fn on_tree_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.tree_bounds();
+        if e.position.x < bounds.right() - SCROLL_BAR {
+            return;
+        }
+        let shown = bounds.size.height.as_f32();
+        let content = self.tree.rows.len() as f32 * ROW.as_f32();
+        let scrolled = -self.list.0.borrow().base_handle.offset().y.as_f32();
+        if let Some((start, length)) = scroll_thumb(shown, shown, content, scrolled) {
+            let at = (e.position.y - bounds.top()).as_f32();
+            let inside = at >= start && at < start + length;
+            let offset = if inside { at - start } else { length / 2.0 };
+            self.drag = Some(Drag::Tree { offset });
+            self.scroll_tree(e.position, offset);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Scroll names sideways. The list scrolls by itself up and down.
+    pub fn on_tree_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (dx, dy) = scroll_delta(e);
+        let dx = if e.modifiers.shift && dx == 0.0 { dy } else { dx };
+        if dx != 0.0 {
+            let most = self.widest_name() - self.names_width() + 20.0;
+            self.scrolled_x = (self.scrolled_x - dx).clamp(0.0, most.max(0.0));
+            cx.notify();
+        }
+    }
+
+    /// About how far the names shown go.
+    fn widest_name(&self) -> f32 {
+        let handle = &self.list.0.borrow().base_handle;
+        let first = (-handle.offset().y / ROW).max(0.0) as usize;
+        let count = (handle.bounds().size.height / ROW) as usize + 2;
+        let rows = self.tree.rows.iter().skip(first).take(count);
+        let width = |row: &model::treeview::Row| {
+            let place = self.state.profile.place(row.func).map_or(0, |place| place.len());
+            let letters = self.state.profile.funcs[row.func as usize].name.len() + place;
+            row.depth as f32 * crate::tree::INDENT + 50.0 + letters as f32 * 6.5
+        };
+        rows.map(width).fold(0.0, f32::max)
+    }
+
+    pub fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.refresh();
+        self.menu = None;
+        self.message = None;
+        self.tree.cursor.selected = index.min(self.tree.rows.len().saturating_sub(1));
+        self.kept = None;
+        cx.notify();
+    }
+
+    // Drawing
+
+    fn height_of_timeline(&self, window: &Window) -> f32 {
+        let most = window.viewport_size().height.as_f32() * 0.4;
+        self.timeline_height.unwrap_or_else(|| {
+            (RULER + self.timeline.content_height() + 1.0).min(most.max(RULER + 60.0))
+        })
+    }
+
+    fn render_timeline(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (viewer, painter) = (cx.entity(), cx.entity());
+        let spot = self.timeline.mouse.map(|at| self.timeline.spot(&self.state.profile.range, at));
+        let cursor = match (self.drag, spot) {
+            (Some(Drag::Grip { .. }), _) => CursorStyle::ClosedHand,
+            (Some(Drag::Start | Drag::End), _) => CursorStyle::ResizeLeftRight,
+            (Some(_), _) => CursorStyle::Arrow,
+            (_, Some(Spot::Start | Spot::End)) => CursorStyle::ResizeLeftRight,
+            (_, Some(Spot::Grip)) => CursorStyle::OpenHand,
+            _ => CursorStyle::Arrow,
+        };
+        div()
+            .id("timeline")
+            .flex_none()
+            .h(px(self.height_of_timeline(window)))
+            .w_full()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_timeline_down))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.drag.is_none() {
+                    this.timeline.mouse = Some(e.position);
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered && this.drag.is_none() {
+                    this.timeline.mouse = None;
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(Self::on_timeline_scroll))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let scale = window.scale_factor();
+                        viewer.update(cx, |this, _| {
+                            this.timeline.layout(
+                                &this.state,
+                                bounds,
+                                scale,
+                                this.highlight.as_ref(),
+                            );
+                        });
+                    },
+                    move |_, _, window, cx| {
+                        // What draws text needs all of `cx`, so take what is drawn.
+                        let timeline =
+                            painter.update(cx, |this, _| std::mem::take(&mut this.timeline));
+                        let selected = painter.read(cx).state.selection().threads.clone();
+                        let profile_range = painter.read(cx).state.profile.range.clone();
+                        timeline.paint(&selected, &profile_range, &theme, window, cx);
+                        painter.update(cx, |this, _| this.timeline = timeline);
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    /// The ranges zoomed into, at the top of the window.
+    fn render_ranges(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let full = &self.state.profile.range;
+        let mut crumbs = Vec::new();
+        if !self.timeline.tracks.is_empty() {
+            crumbs.push(format!("Full Range ({})", brief_length(full.end - full.start)));
+        }
+        crumbs.extend(self.timeline.zooms.iter().map(|r| brief_length(r.end - r.start)));
+        let selected = self.timeline.selection.as_ref().map(|r| brief_length(r.end - r.start));
+        let click = cx.listener(|this, &count: &usize, _, cx| {
+            if count < this.timeline.zooms.len() || this.timeline.selection.is_some() {
+                this.timeline.zooms.truncate(count);
+                this.timeline.selection = None;
+                this.stale = true;
+                cx.notify();
+            }
+        });
+        breadcrumbs("range", crumbs, selected, theme, click)
+    }
+
+    /// The transforms applied, above the tree.
+    fn render_transforms(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let root = match self.state.selection().threads[..] {
+            [thread] => format!("Complete “{}”", self.state.profile.threads[thread].name),
+            ref threads => format!("Complete {}", count_text(threads.len(), "thread")),
+        };
+        let mut crumbs = vec![root];
+        crumbs.extend(self.state.transforms().iter().map(|transform| {
+            let (what, name) = self.state.transform_parts(transform);
+            let (first, rest) = what.split_at(1);
+            format!("{}{rest}: {name}", first.to_uppercase())
+        }));
+        let click = cx.listener(|this, &count: &usize, _, cx| {
+            this.refresh();
+            this.undo_transforms(count);
+            cx.notify();
+        });
+        breadcrumbs("transform", crumbs, None, theme, click)
+    }
+
+    fn render_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let inverted = self.tree.is_inverted();
+        bar(25.0, theme)
+            .bg(theme.raised)
+            .child(
+                div()
+                    .id("invert")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(11.0))
+                    .child(
+                        div()
+                            .size(px(13.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(2.0))
+                            .border_1()
+                            .border_color(theme.arrow)
+                            .text_size(px(10.0))
+                            .when(inverted, |this| {
+                                this.bg(theme.chosen).text_color(gpui::white()).child("✓")
+                            }),
+                    )
+                    .child("Invert call stack")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Command::Invert, window, cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child("Filter stacks:")
+            .child(div().w(px(300.0)).h(px(20.0)).mx(px(4.0)).child(self.filter.clone()))
+    }
+
+    fn render_tabs(&self, theme: &Theme) -> impl IntoElement + use<> {
+        let tab = div()
+            .flex()
+            .justify_center()
+            .min_w(px(104.0))
+            .h_full()
+            .pt(px(4.0))
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.raised)
+            .text_size(px(12.0))
+            .relative()
+            .child(div().absolute().top_0().left_0().w_full().h(px(2.0)).bg(theme.accent))
+            .child("Call Tree");
+        div()
+            .flex()
+            .flex_none()
+            .h(px(28.0))
+            .bg(theme.lowered)
+            .child(tab)
+            .child(div().flex_1().h_full().border_b_1().border_color(theme.border))
+    }
+}
+
+fn scroll_delta(e: &ScrollEvent) -> (f32, f32) {
+    match e.delta {
+        ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+        ScrollDelta::Lines(p) => (p.x * 3.0 * ROW.as_f32(), p.y * 3.0 * ROW.as_f32()),
+    }
+}
+
+fn bar(height: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .h(px(height))
+        .border_b_1()
+        .border_color(theme.border)
+}
+
+/// `items`, each inside the one before, and one that is not yet chosen.
+/// `click` gets the index of the one clicked.
+fn breadcrumbs(
+    id: &'static str,
+    items: Vec<String>,
+    next: Option<String>,
+    theme: &Theme,
+    click: impl Fn(&usize, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let (last, theme) = (items.len().saturating_sub(1), *theme);
+    let click = std::rc::Rc::new(click);
+    let separator = move || div().flex_none().px(px(6.0)).text_color(theme.arrow).child("›");
+    let items = items.into_iter().enumerate().flat_map(move |(i, text)| {
+        let click = click.clone();
+        let item = div()
+            .id((id, i))
+            .flex()
+            .items_center()
+            .h_full()
+            .min_w(px(20.0))
+            .px(px(6.0))
+            .when(i == last, |this| this.text_color(theme.chosen))
+            .when(i != last, |this| this.hover(|this| this.bg(theme.hover)))
+            .child(div().truncate().child(text))
+            .on_click(move |_, window, cx| click(&i, window, cx));
+        let before = (i > 0).then(|| separator().into_any_element());
+        before.into_iter().chain([item.into_any_element()])
+    });
+    let next = next.map(|text| div().opacity(0.65).px(px(6.0)).flex_none().child(text));
+    div()
+        .flex()
+        .items_center()
+        .h_full()
+        .min_w_0()
+        .overflow_hidden()
+        .children(items)
+        .children(next.map(|next| div().flex().child(separator()).child(next)))
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh();
+        self.update_highlight();
+        let theme = Theme::of(window);
+        let timed = !self.timeline.tracks.is_empty();
+        let name = self.state.profile.product.clone().map_or(self.title.clone(), Into::into);
+        let dragging = self.drag.is_some().then(|| cx.entity());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .bg(theme.background)
+            .text_color(theme.text)
+            .font_family(self.font.clone())
+            .text_size(FONT_SIZE)
+            .line_height(ROW)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .child(
+                bar(24.0, &theme)
+                    .bg(theme.lowered)
+                    .text_color(theme.lowered_text)
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(name),
+                    )
+                    .child(div().w(px(1.0)).h(px(16.0)).mr(px(4.0)).bg(theme.border))
+                    .child(self.render_ranges(&theme, cx)),
+            )
+            .when(timed, |this| {
+                this.child(self.render_timeline(theme, window, cx)).child(
+                    div()
+                        .id("splitter")
+                        .flex_none()
+                        .w_full()
+                        .h(px(SPLITTER))
+                        .bg(theme.splitter)
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                let offset =
+                                    (this.timeline.bounds.bottom() - e.position.y).as_f32();
+                                this.drag = Some(Drag::Splitter { offset });
+                                cx.notify();
+                            }),
+                        ),
+                )
+            })
+            .child(self.render_tabs(&theme))
+            .child(self.render_settings(&theme, cx))
+            .child(bar(24.0, &theme).bg(theme.raised).child(self.render_transforms(&theme, cx)))
+            .child(self.render_tree(theme, window, cx))
+            .children(self.message.clone().map(|message| {
+                div()
+                    .flex_none()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .bg(theme.lowered)
+                    .child(message)
+            }))
+            .children(self.render_menu(&theme, cx))
+            // The mouse can leave the window, or what it was pressed on.
+            .children(dragging.map(|viewer| {
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let other = viewer.clone();
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                viewer.update(cx, |this, cx| this.on_drag(e, window, cx));
+                            }
+                        });
+                        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                other.update(cx, |this, cx| this.on_drag_end(e, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            }))
+    }
+}
+
+/// The name of a key as Emacs has it, which is how commands know them.
+fn key_name(keystroke: &Keystroke) -> String {
+    let keys = &keystroke.modifiers;
+    let mut prefix = String::new();
+    if keys.control || keys.platform {
+        prefix.push_str("C-");
+    }
+    if keys.alt {
+        prefix.push_str("M-");
+    }
+    let shift = if keys.shift { "S-" } else { "" };
+    let special = match keystroke.key.as_str() {
+        "enter" => "RET",
+        "tab" => "TAB",
+        "space" => "SPC",
+        "backspace" => "DEL",
+        "escape" => "ESC",
+        "left" => "<left>",
+        "right" => "<right>",
+        "up" => "<up>",
+        "down" => "<down>",
+        "pageup" => "<prior>",
+        "pagedown" => "<next>",
+        "home" => "<home>",
+        "end" => "<end>",
+        key => {
+            // What is typed depends on the keyboard.
+            let typed = keystroke.key_char.clone().filter(|_| prefix.is_empty());
+            let key = match typed {
+                Some(typed) => typed,
+                None if keys.shift => key.to_uppercase(),
+                None => key.to_owned(),
+            };
+            return prefix + &key;
+        }
+    };
+    format!("{prefix}{shift}{special}")
+}

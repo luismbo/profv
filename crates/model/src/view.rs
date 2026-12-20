@@ -5,6 +5,7 @@
 
 use crate::tree::Callees;
 use crate::{FuncId, NodeId, PathTable, Profile, StackId};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,30 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     let name = name.to_lowercase();
     let mut parts = pattern.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     parts.any(|part| name.contains(&part))
+}
+
+/// Where in `name` are the strings of `pattern`, in order and without overlaps.
+pub fn match_ranges(pattern: &str, name: &str) -> Vec<Range<usize>> {
+    let lower = name.to_lowercase();
+    // Few letters take other space in lower case. Then nobody knows where.
+    if lower.len() != name.len() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for part in pattern.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        ranges.extend(lower.match_indices(&part).map(|(at, part)| at..at + part.len()));
+    }
+    ranges.retain(|r| name.is_char_boundary(r.start) && name.is_char_boundary(r.end));
+    ranges.sort_by_key(|r| r.start);
+    let mut end = 0;
+    ranges.retain(|r| {
+        let apart = r.start >= end;
+        if apart {
+            end = r.end;
+        }
+        apart
+    });
+    ranges
 }
 
 /// Whether each stack has samples of its own.

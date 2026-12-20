@@ -190,7 +190,20 @@ fn skip(spans: &[Span], from: usize, time: f64) -> usize {
 /// from 0 to 1. That is the CPU time it used, if known, or else the time that
 /// it has a stack.
 pub fn activity(profile: &Profile, thread: &Thread, range: &Range<f64>, bins: usize) -> Vec<f32> {
-    let mut busy = vec![0f64; bins];
+    activity_layers(profile, thread, range, bins, 1, |_| 0).remove(0)
+}
+
+/// The activity of a thread, split in `layers`: `layer` has the one of each
+/// sample. Together they are at most 1.
+pub fn activity_layers(
+    profile: &Profile,
+    thread: &Thread,
+    range: &Range<f64>,
+    bins: usize,
+    layers: usize,
+    layer: impl Fn(usize) -> usize,
+) -> Vec<Vec<f32>> {
+    let mut busy = vec![Vec::new(); layers];
     if thread.is_timed() {
         for i in thread.samples_in(Some(range)) {
             let span = thread.span(i, profile.range.start);
@@ -199,11 +212,22 @@ pub fn activity(profile: &Profile, thread: &Thread, range: &Range<f64>, bins: us
                 None => thread.stacks[i].is_some() as u8 as f64,
             };
             if share > 0.0 {
-                spread(&mut busy, range, &span, share);
+                let busy = &mut busy[layer(i)];
+                busy.resize(bins, 0f64);
+                spread(busy, range, &span, share);
             }
         }
     }
-    busy.into_iter().map(|b| b.min(1.0) as f32).collect()
+    for layer in &mut busy {
+        layer.resize(bins, 0.0);
+    }
+    for bin in 0..bins {
+        let total: f64 = busy.iter().map(|layer| layer[bin]).sum();
+        if total > 1.0 {
+            busy.iter_mut().for_each(|layer| layer[bin] /= total);
+        }
+    }
+    busy.into_iter().map(|layer| layer.into_iter().map(|b| b as f32).collect()).collect()
 }
 
 /// How much of each of `bins` equal parts of `range` was spent in garbage

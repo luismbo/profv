@@ -34,6 +34,8 @@ pub enum Command {
     Export(Export),
     /// Explore a profile in the terminal
     Tui(Tui),
+    /// Explore a profile in a window
+    Gui(Gui),
 }
 
 #[derive(Args)]
@@ -186,6 +188,15 @@ pub struct Tui {
     pub samples: Samples,
     #[command(flatten)]
     pub stacks: Stacks,
+}
+
+#[derive(Args)]
+pub struct Gui {
+    /// The profile, or - for the standard input
+    pub file: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
 }
 
 #[derive(Args)]

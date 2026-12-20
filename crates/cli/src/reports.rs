@@ -1,9 +1,9 @@
 //! The reports.
 
-use crate::args::{Callers, Command, Info, Input, Markers, Report, Tree};
+use crate::args::{Callers, Command, Gui, Info, Input, Markers, Report, Tree};
 use crate::output::*;
 use crate::selection::{find_function, open, parse_time, select, shown};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::ArgMatches;
 use model::inverted::InvertedTree;
 use model::state::Selection;
@@ -40,7 +40,27 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
             tui::run(shown(&input, &options.samples, &options.stacks, matches)?)?;
             Ok(String::new())
         }
+        Command::Gui(options) => {
+            start_gui(options)?;
+            Ok(String::new())
+        }
     }
+}
+
+/// Start the GUI, which is another program so that this one needs no graphics
+/// libraries. It should be next to this one, or else in the PATH.
+fn start_gui(options: &Gui) -> Result<()> {
+    let name = format!("prof-gui{}", std::env::consts::EXE_SUFFIX);
+    let here = std::env::current_exe().ok().map(|path| path.with_file_name(&name));
+    let program = here.filter(|path| path.exists()).unwrap_or(name.into());
+    let mut command = std::process::Command::new(&program);
+    if let Some(event) = &options.event {
+        command.arg("--event").arg(event);
+    }
+    let status = command.arg(&options.file).status();
+    let status = status.with_context(|| format!("can't start {}", program.display()))?;
+    // It said what went wrong.
+    std::process::exit(status.code().unwrap_or(1))
 }
 
 fn warnings(profile: &Profile) -> String {

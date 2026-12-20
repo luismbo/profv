@@ -1,6 +1,7 @@
 //! What an interface shows of a profile: which samples, and how their stacks
 //! are transformed.
 
+use crate::commands::Command;
 use crate::text::{time_text, unit_name, weight_text};
 use crate::tree::CallTree;
 use crate::view::{Transform, View, ViewOptions};
@@ -136,6 +137,65 @@ impl State {
         nodes.filter(|&id| total(id) > 0.0).rev().max_by(|&a, &b| total(a).total_cmp(&total(b)))
     }
 
+    /// Whether each call node is the one at `path`, or is below it. In inverted
+    /// trees, paths start at the function that was running.
+    pub fn nodes_below(&self, path: &[FuncId], inverted: bool) -> Vec<bool> {
+        let nodes = &self.view.nodes;
+        let mut below = vec![false; nodes.len()];
+        if inverted {
+            for (id, below) in below.iter_mut().enumerate() {
+                let mut next = Some(id as NodeId);
+                *below = path.iter().all(|&func| {
+                    let node = next.map(|id| nodes.get(id));
+                    next = node.and_then(|node| node.prefix);
+                    node.is_some_and(|node| node.item == func)
+                });
+            }
+            return below;
+        }
+        let mut top = None;
+        for &func in path {
+            top = nodes.find(top, func);
+            if top.is_none() {
+                return below;
+            }
+        }
+        // Callers come before what they call.
+        for id in 0..nodes.len() {
+            let prefix = nodes.get(id as NodeId).prefix;
+            below[id] = top == Some(id as NodeId) || prefix.is_some_and(|p| below[p as usize]);
+        }
+        below
+    }
+
+    /// The transform that `command` does to `func`, or to the call node at
+    /// `path`, or else why it can't.
+    pub fn transform_for(
+        &mut self,
+        command: Command,
+        func: FuncId,
+        path: &[FuncId],
+        inverted: bool,
+    ) -> Result<Transform, String> {
+        Ok(match command {
+            Command::FocusNode => Transform::FocusNode { path: path.to_vec(), inverted },
+            Command::MergeNode if inverted => {
+                return Err("Call nodes can't be merged in an inverted tree".into());
+            }
+            Command::MergeNode => Transform::MergeNode(path.to_vec()),
+            Command::FocusFunction => Transform::FocusFunction(func),
+            Command::MergeFunction => Transform::MergeFunction(func),
+            Command::DropFunction => Transform::DropFunction(func),
+            Command::CollapseSubtree => Transform::CollapseSubtree(func),
+            Command::CollapseRecursion => Transform::CollapseRecursion(func),
+            Command::CollapseDirectRecursion => Transform::CollapseDirectRecursion(func),
+            Command::CollapseGroup => self.collapse_group(func).ok_or_else(|| {
+                format!("{} has no {}", self.label(func), self.profile.group_label)
+            })?,
+            _ => return Err(format!("{command:?} is not a transform")),
+        })
+    }
+
     pub fn label(&self, func: FuncId) -> &str {
         &self.labels[func as usize]
     }
@@ -166,8 +226,14 @@ impl State {
 
     /// A few words for `transform`, for a list of those applied.
     pub fn transform_text(&self, transform: &Transform) -> String {
+        let (what, name) = self.transform_parts(transform);
+        format!("{what} {name}")
+    }
+
+    /// What `transform` does, and to what.
+    pub fn transform_parts(&self, transform: &Transform) -> (&'static str, String) {
         let last = |path: &[FuncId]| path.last().map_or("", |&f| self.label(f)).to_owned();
-        let (what, name) = match transform {
+        match transform {
             Transform::FocusNode { path, .. } => ("focus node", last(path)),
             Transform::FocusFunction(f) => ("focus", self.label(*f).to_owned()),
             Transform::MergeNode(path) => ("merge node", last(path)),
@@ -179,7 +245,6 @@ impl State {
                 ("direct recursion", self.label(*f).to_owned())
             }
             Transform::CollapseGroup { group, .. } => ("group", group.clone()),
-        };
-        format!("{what} {name}")
+        }
     }
 }

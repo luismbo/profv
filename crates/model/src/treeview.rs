@@ -1,10 +1,10 @@
-//! The call tree: which nodes are expanded, and the rows that this gives.
+//! The call tree as a list: which nodes are expanded, and the rows that this gives.
 
-use crate::tables::Cursor;
-use model::inverted::InvertedTree;
-use model::state::State;
-use model::view::Transform;
-use model::{FuncId, PathTable, Profile};
+use crate::cursor::Cursor;
+use crate::inverted::InvertedTree;
+use crate::state::State;
+use crate::view::Transform;
+use crate::{FuncId, PathTable, Profile};
 use std::collections::{HashMap, HashSet};
 
 /// Trees can have millions of nodes, and inverted ones many more.

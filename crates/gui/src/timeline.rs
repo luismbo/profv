@@ -1,0 +1,683 @@
+//! The timeline: a track per thread with how busy it was and with what, where
+//! one chooses what time to show.
+
+use crate::paint::{Label, SCROLL_BAR, area, line, polygon, scroll_bar};
+use crate::theme::{Category, ROW, Theme};
+use gpui::{App, Bounds, ContentMask, Corners, Hsla, Pixels, Point, Window, fill, point, px, size};
+use model::layout::activity_layers;
+use model::state::State;
+use model::text::{brief_length, brief_time, round_times};
+use model::{MarkerKind, Profile};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+pub const RULER: f32 = 20.0;
+const LABELS: f32 = 150.0;
+/// To the right of the tracks, for their scroll bar.
+const MARGIN: f32 = 15.0;
+const INDENT: f32 = 15.0;
+const TRACK: f32 = 44.0;
+const MARKERS: f32 = 26.0;
+const GRAPH: f32 = 25.0;
+const SAMPLES: f32 = 5.0;
+/// How near one has to be to an end of the selection to take it.
+const REACH: f32 = 5.0;
+const ZOOM_BUTTON: f32 = 15.0;
+/// The shortest time that can be shown, in milliseconds.
+const SHORTEST: f64 = 1e-3;
+
+pub struct Track {
+    pub thread: usize,
+    /// Whether it belongs to the process of a track above.
+    local: bool,
+    title: String,
+    details: Option<String>,
+    /// Those to show above the graph.
+    markers: Vec<Range<f64>>,
+}
+
+impl Track {
+    fn height(&self) -> f32 {
+        if self.markers.is_empty() { TRACK } else { TRACK + MARKERS }
+    }
+}
+
+/// The threads of `profile`, each process together, starting with its main one.
+/// Those where nothing happened are left out.
+pub fn tracks(profile: &Profile) -> Vec<Track> {
+    let mut processes: Vec<Vec<usize>> = Vec::new();
+    let mut known = HashMap::new();
+    for (i, thread) in profile.threads.iter().enumerate() {
+        let has_markers = || profile.markers.iter().any(|m| m.thread == Some(i));
+        if thread.stacks.iter().all(Option::is_none) && !has_markers() {
+            continue;
+        }
+        let process = *known.entry((&thread.pid, &thread.process)).or_insert(processes.len());
+        if process == processes.len() {
+            processes.push(Vec::new());
+        }
+        if thread.tid.is_some() && thread.tid == thread.pid {
+            processes[process].insert(0, i);
+        } else {
+            processes[process].push(i);
+        }
+    }
+    let mut tracks = Vec::new();
+    for threads in processes {
+        for (place, &i) in threads.iter().enumerate() {
+            let thread = &profile.threads[i];
+            let details = thread.pid.as_ref().filter(|_| place == 0);
+            tracks.push(Track {
+                thread: i,
+                local: place > 0,
+                title: thread.name.clone(),
+                details: details.map(|pid| format!("PID: {pid}")),
+                markers: Vec::new(),
+            });
+        }
+    }
+    for marker in profile.markers.iter().filter(|m| m.kind == MarkerKind::Gc) {
+        // Those of the whole program go at the top.
+        let track = match marker.thread {
+            Some(thread) => tracks.iter_mut().find(|track| track.thread == thread),
+            None => tracks.first_mut(),
+        };
+        if let Some(track) = track {
+            track.markers.push(marker.start..marker.end.unwrap_or(marker.start));
+        }
+    }
+    tracks
+}
+
+/// The samples to tell apart in some tracks: those in some call nodes.
+pub struct Highlight {
+    /// Different for each highlight.
+    pub id: u64,
+    pub threads: Vec<usize>,
+    /// For each call node.
+    pub nodes: Vec<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct GraphKey {
+    range: Range<f64>,
+    bins: usize,
+    version: u64,
+    highlight: Option<u64>,
+}
+
+/// How to draw the samples of a layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Look {
+    Normal,
+    Faded,
+    /// They are not in the view.
+    Absent,
+}
+
+const LOOKS: [Look; 3] = [Look::Normal, Look::Faded, Look::Absent];
+
+/// What a track shows, along pixels of the screen.
+struct Graph {
+    key: GraphKey,
+    /// From the bottom up, with the top of each layer in each pixel.
+    layers: Vec<(Category, Look, Vec<f32>)>,
+    /// Where there are samples, and whether they are highlighted.
+    samples: Vec<(Range<usize>, bool)>,
+    markers: Vec<Range<f32>>,
+}
+
+/// Averages over `radius` values to each side.
+fn blur(values: &mut [f32], radius: usize) {
+    let source = values.to_vec();
+    let last = source.len() as isize - 1;
+    let at = |i: isize| source[i.clamp(0, last) as usize] as f64;
+    let radius = radius as isize;
+    let mut sum: f64 = (-radius - 1..radius).map(at).sum();
+    for (i, value) in values.iter_mut().enumerate() {
+        let i = i as isize;
+        sum += at(i + radius) - if i == 0 { at(-radius - 1) } else { at(i - radius - 1) };
+        *value = (sum / (2 * radius + 1) as f64).max(0.0) as f32;
+    }
+}
+
+/// The runs of equal values that are not 0.
+fn runs(values: &[u8]) -> Vec<(Range<usize>, u8)> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for part in values.chunk_by(|a, b| a == b) {
+        if part[0] != 0 {
+            runs.push((start..start + part.len(), part[0]));
+        }
+        start += part.len();
+    }
+    runs
+}
+
+impl Graph {
+    fn new(state: &State, track: &Track, key: GraphKey, below: Option<&[bool]>) -> Self {
+        let (profile, view) = (&state.profile, &state.view);
+        let thread = &profile.threads[track.thread];
+        let kinds: Vec<Category> = profile.funcs.iter().map(|f| Category::of(f.kind)).collect();
+        let layer = |category: Category, look: Look| category as usize * 3 + look as usize;
+        let of_sample = |i: usize| match view.node(thread.stacks[i]) {
+            Some(node) => {
+                let category = kinds[view.func(node) as usize];
+                let faded = below.is_some_and(|below| !below[node as usize]);
+                layer(category, if faded { Look::Faded } else { Look::Normal })
+            }
+            None if thread.stacks[i].is_some() => layer(Category::Grey, Look::Absent),
+            None => layer(Category::Grey, Look::Normal),
+        };
+        let bins = key.bins;
+        let count = Category::ALL.len() * 3;
+        let parts = activity_layers(profile, thread, &key.range, bins, count, of_sample);
+        let mut layers = Vec::new();
+        let mut top = vec![0f32; bins];
+        for (i, mut part) in parts.into_iter().enumerate() {
+            if part.iter().all(|&share| share == 0.0) {
+                continue;
+            }
+            for radius in [3, 2, 2] {
+                blur(&mut part, radius);
+            }
+            top.iter_mut().zip(&part).for_each(|(top, share)| *top += share);
+            layers.push((Category::ALL[i / 3], LOOKS[i % 3], top.clone()));
+        }
+
+        let scale = bins as f64 / (key.range.end - key.range.start);
+        let mut present = vec![0u8; bins];
+        for i in thread.samples_in(Some(&key.range)) {
+            let Some(node) = view.node(thread.stacks[i]) else { continue };
+            let span = thread.span(i, profile.range.start);
+            let start = ((span.start - key.range.start) * scale).max(0.0) as usize;
+            let end = ((span.end - key.range.start) * scale) as usize;
+            let mark = 1 + below.is_some_and(|below| below[node as usize]) as u8;
+            let (start, end) = (start.min(bins - 1), end.min(bins));
+            for present in &mut present[start..end.max(start + 1)] {
+                *present = mark.max(*present);
+            }
+        }
+        let samples = runs(&present).into_iter().map(|(run, mark)| (run, mark == 2)).collect();
+
+        let mut markers: Vec<Range<f32>> = Vec::new();
+        for marker in &track.markers {
+            if marker.start >= key.range.end || marker.end < key.range.start {
+                continue;
+            }
+            let x = |time: f64| {
+                ((time.clamp(key.range.start, key.range.end) - key.range.start) * scale) as f32
+            };
+            let (start, end) = (x(marker.start), x(marker.end));
+            match markers.last_mut() {
+                Some(last) if start < last.end + 1.0 => last.end = last.end.max(end),
+                _ => markers.push(start..end),
+            }
+        }
+        Graph { key, layers, samples, markers }
+    }
+}
+
+/// What is at some point of the timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spot {
+    Start,
+    End,
+    /// The selection, in the ruler.
+    Grip,
+    ZoomButton,
+    Ruler,
+    /// An index into the tracks.
+    Graph(usize),
+    Label(usize),
+    ScrollBar,
+    Nothing,
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    pub tracks: Vec<Track>,
+    /// The ranges zoomed into, each inside the one before.
+    pub zooms: Vec<Range<f64>>,
+    /// The time selected, which the views show.
+    pub selection: Option<Range<f64>>,
+    pub mouse: Option<Point<Pixels>>,
+    /// How many pixels of tracks are above those shown.
+    pub scrolled: f32,
+    pub bounds: Bounds<Pixels>,
+    graphs: Vec<Option<Rc<Graph>>>,
+}
+
+impl Timeline {
+    pub fn new(profile: &Profile) -> Self {
+        let tracks = if profile.is_timed() { tracks(profile) } else { Vec::new() };
+        Timeline { graphs: tracks.iter().map(|_| None).collect(), tracks, ..Timeline::default() }
+    }
+
+    /// The time that the tracks show.
+    pub fn range(&self, full: &Range<f64>) -> Range<f64> {
+        self.zooms.last().unwrap_or(full).clone()
+    }
+
+    /// The time that the views show, or `None` for all of it.
+    pub fn shown(&self) -> Option<Range<f64>> {
+        self.selection.as_ref().or(self.zooms.last()).cloned()
+    }
+
+    pub fn content_height(&self) -> f32 {
+        self.tracks.iter().map(Track::height).sum()
+    }
+
+    fn tracks_area(&self) -> Bounds<Pixels> {
+        let b = self.bounds;
+        area(b.left(), b.top() + px(RULER), b.size.width, (b.size.height - px(RULER)).max(px(0.0)))
+    }
+
+    /// Where time goes, in the ruler and in the tracks.
+    fn plot(&self) -> Bounds<Pixels> {
+        let b = self.bounds;
+        let width = (b.size.width - px(LABELS + MARGIN)).max(px(1.0));
+        area(b.left() + px(LABELS), b.top(), width, b.size.height)
+    }
+
+    fn x(&self, range: &Range<f64>, time: f64) -> Pixels {
+        let plot = self.plot();
+        let share = ((time - range.start) / (range.end - range.start)).clamp(0.0, 1.0);
+        plot.left() + plot.size.width * share as f32
+    }
+
+    /// The time at `x`, or at the nearest end.
+    pub fn time_at(&self, full: &Range<f64>, x: Pixels) -> f64 {
+        let (plot, range) = (self.plot(), self.range(full));
+        let share = ((x - plot.left()).as_f32() / plot.size.width.as_f32()).clamp(0.0, 1.0);
+        range.start + share as f64 * (range.end - range.start)
+    }
+
+    fn zoom_button(&self, range: &Range<f64>) -> Option<Point<Pixels>> {
+        let selection = self.selection.as_ref()?;
+        let (start, end) = (self.x(range, selection.start), self.x(range, selection.end));
+        let tracks = self.tracks_area();
+        Some(point(start + (end - start) / 2.0, tracks.top() + tracks.size.height / 2.0))
+    }
+
+    /// The track at `y`, and where in it.
+    fn track_at(&self, y: Pixels) -> Option<usize> {
+        let mut top = self.tracks_area().top() - px(self.scrolled);
+        self.tracks.iter().position(|track| {
+            top += px(track.height());
+            y < top
+        })
+    }
+
+    pub fn spot(&self, full: &Range<f64>, at: Point<Pixels>) -> Spot {
+        let (plot, tracks, range) = (self.plot(), self.tracks_area(), self.range(full));
+        if !self.bounds.contains(&at) || self.tracks.is_empty() {
+            return Spot::Nothing;
+        }
+        if at.x >= self.bounds.right() - SCROLL_BAR && tracks.contains(&at) {
+            return Spot::ScrollBar;
+        }
+        if let Some(center) = self.zoom_button(&range)
+            && (at.x - center.x).as_f32().hypot((at.y - center.y).as_f32()) <= ZOOM_BUTTON
+        {
+            return Spot::ZoomButton;
+        }
+        let in_plot = at.x >= plot.left() && at.x < plot.right();
+        if tracks.contains(&at) {
+            return match self.track_at(at.y) {
+                Some(track) if in_plot => Spot::Graph(track),
+                Some(track) if at.x < plot.left() => Spot::Label(track),
+                _ => Spot::Nothing,
+            };
+        }
+        if let Some(selection) = &self.selection {
+            let (start, end) = (self.x(&range, selection.start), self.x(&range, selection.end));
+            let (to_start, to_end) = ((at.x - start).abs(), (at.x - end).abs());
+            if to_start.min(to_end) <= px(REACH) {
+                return if to_start < to_end { Spot::Start } else { Spot::End };
+            }
+            if at.x > start && at.x < end {
+                return Spot::Grip;
+            }
+        }
+        if in_plot { Spot::Ruler } else { Spot::Nothing }
+    }
+
+    /// Select the time from `a` to `b`, inside what the tracks show.
+    pub fn select(&mut self, full: &Range<f64>, a: f64, b: f64) {
+        let range = self.range(full);
+        let start = a.min(b).clamp(range.start, range.end);
+        let end = a.max(b).clamp(range.start, range.end);
+        self.selection = (end - start > SHORTEST.min(range.end - range.start) / 2.0)
+            .then(|| start..end.max(start + SHORTEST).min(range.end));
+    }
+
+    /// Put the selection, of the length it has, at `start`, or as near as it can.
+    pub fn move_selection(&mut self, full: &Range<f64>, start: f64) {
+        let range = self.range(full);
+        if let Some(selection) = &mut self.selection {
+            let length = selection.end - selection.start;
+            let start = start.clamp(range.start, (range.end - length).max(range.start));
+            *selection = start..start + length;
+        }
+    }
+
+    /// Show only the selected time, and return whether there is one.
+    pub fn zoom(&mut self) -> bool {
+        let selection = self.selection.take();
+        let zoomed = selection.is_some();
+        self.zooms.extend(selection);
+        zoomed
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.content_height() - self.tracks_area().size.height.as_f32()).max(0.0)
+    }
+
+    pub fn scroll_to(&mut self, scrolled: f32) {
+        self.scrolled = scrolled.clamp(0.0, self.max_scroll());
+    }
+
+    /// Know where it is drawn, and find what to draw there.
+    pub fn layout(
+        &mut self,
+        state: &State,
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        highlight: Option<&Highlight>,
+    ) {
+        self.bounds = bounds;
+        self.scroll_to(self.scrolled);
+        let range = self.range(&state.profile.range);
+        let bins = (self.plot().size.width.as_f32() * scale).round().max(1.0) as usize;
+        if range.is_empty() {
+            return;
+        }
+        let area = self.tracks_area();
+        let mut top = -self.scrolled;
+        for (i, track) in self.tracks.iter().enumerate() {
+            let bottom = top + track.height();
+            let seen = bottom > 0.0 && top < area.size.height.as_f32();
+            top = bottom;
+            if !seen {
+                continue;
+            }
+            let highlight = highlight.filter(|h| h.threads.contains(&track.thread));
+            let key = GraphKey {
+                range: range.clone(),
+                bins,
+                version: state.version(),
+                highlight: highlight.map(|h| h.id),
+            };
+            if self.graphs[i].as_ref().is_none_or(|graph| graph.key != key) {
+                let below = highlight.map(|h| &*h.nodes);
+                self.graphs[i] = Some(Rc::new(Graph::new(state, track, key, below)));
+            }
+        }
+    }
+
+    pub fn paint(
+        &self,
+        threads: &[usize],
+        full: &Range<f64>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let range = self.range(full);
+        let tracks = self.tracks_area();
+        window.paint_quad(fill(tracks, theme.lowered));
+        window.with_content_mask(Some(ContentMask { bounds: tracks }), |window| {
+            let mut top = tracks.top() - px(self.scrolled);
+            for (track, graph) in self.tracks.iter().zip(&self.graphs) {
+                let height = px(track.height());
+                if top + height > tracks.top() && top < tracks.bottom() {
+                    let bounds = area(tracks.left(), top, tracks.size.width, height);
+                    let selected = threads.contains(&track.thread);
+                    self.paint_track(track, graph.as_deref(), selected, bounds, theme, window, cx);
+                }
+                top += height;
+            }
+            scroll_bar(tracks, self.content_height(), self.scrolled, theme, window);
+        });
+        self.paint_ruler(&range, theme, window, cx);
+        self.paint_selection(full, &range, theme, window, cx);
+    }
+
+    fn paint_ruler(&self, range: &Range<f64>, theme: &Theme, window: &mut Window, cx: &mut App) {
+        let font = window.text_style().font();
+        let (b, plot) = (self.bounds, self.plot());
+        window.paint_quad(fill(area(b.left(), b.top(), b.size.width, px(RULER)), theme.raised));
+        let count = self.tracks.len();
+        let text = if count == 1 { "1 track".into() } else { format!("{count} tracks") };
+        Label::new(text, theme.text).paint(
+            point(b.left() + px(8.0), b.top() + px(2.0)),
+            &font,
+            window,
+            cx,
+        );
+        let least = 55.0 / plot.size.width.as_f32() as f64 * (range.end - range.start);
+        let (times, step) = round_times(range, least);
+        for time in times {
+            let x = self.x(range, time);
+            if x <= plot.left() {
+                continue;
+            }
+            window.paint_quad(fill(area(x, b.top(), px(1.0), px(RULER)), theme.border));
+            let label = Label::new(brief_time(time, step), theme.ruler_text).small(9.0);
+            let left = x - px(5.0) - label.width(&font, window);
+            if left > plot.left() {
+                label.paint(point(left, b.top() + px(2.0)), &font, window, cx);
+            }
+        }
+        let line = |x, y, w, h, window: &mut Window| {
+            window.paint_quad(fill(area(x, y, w, h), theme.border))
+        };
+        line(b.left(), b.top() + px(RULER - 1.0), b.size.width, px(1.0), window);
+        line(plot.left() - px(1.0), b.top(), px(1.0), px(RULER), window);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_track(
+        &self,
+        track: &Track,
+        graph: Option<&Graph>,
+        selected: bool,
+        bounds: Bounds<Pixels>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let font = window.text_style().font();
+        let plot = self.plot();
+        let (top, height) = (bounds.top(), bounds.size.height);
+        let left = bounds.left() + px(if track.local { INDENT } else { 0.0 });
+        if track.local {
+            window
+                .paint_quad(fill(area(bounds.left(), top, px(INDENT), height), theme.local_tracks));
+        }
+        let color = if selected { theme.selected_track } else { theme.raised };
+        window.paint_quad(fill(area(left, top, plot.right() - left, height), color));
+        window.paint_quad(fill(area(left, top, plot.right() - left, px(1.0)), theme.border));
+        window.paint_quad(fill(area(plot.left() - px(1.0), top, px(1.0), height), theme.border));
+        window.paint_quad(fill(area(plot.right(), top, px(1.0), height), theme.border));
+        let edge = if selected { (px(3.0), theme.chosen) } else { (px(1.0), theme.border) };
+        if selected || track.local {
+            window.paint_quad(fill(area(left, top, edge.0, height), edge.1));
+        }
+
+        let label = area(left, top, plot.left() - left - px(4.0), height);
+        window.with_content_mask(Some(ContentMask { bounds: label }), |window| {
+            let lines = if track.details.is_some() { 2.0 } else { 1.0 };
+            let mut at = point(left + px(10.0), top + (height - ROW * lines * 0.9) / 2.0);
+            Label::new(track.title.clone(), theme.text).paint(at, &font, window, cx);
+            if let Some(details) = &track.details {
+                at.y += px(14.0);
+                Label::new(details.clone(), theme.dim_text)
+                    .small(10.0)
+                    .paint(at, &font, window, cx);
+            }
+        });
+
+        let Some(graph) = graph else { return };
+        let pixel = plot.size.width / graph.key.bins as f32;
+        let x = |bin: f32| plot.left() + pixel * bin;
+        let base = bounds.bottom() - px(SAMPLES + 1.0);
+        for marker in &graph.markers {
+            let width = (pixel * (marker.end - marker.start)).max(px(3.0));
+            let pill = area(x(marker.start), base - px(GRAPH + 20.0), width, px(6.0));
+            let round = Corners::all((width / 2.0).min(px(3.0)));
+            window.paint_quad(fill(pill, theme.marker).corner_radii(round));
+        }
+        let mut below: Option<&Vec<f32>> = None;
+        for (category, look, tops) in &graph.layers {
+            let color = match look {
+                Look::Normal => theme.category(*category, true),
+                Look::Faded => theme.category(*category, false),
+                Look::Absent => Hsla { a: 0.25, ..theme.category(Category::Grey, true) },
+            };
+            let floor = |i: usize| below.map_or(0.0, |below| below[i]);
+            let y = |level: f32| base - px(GRAPH * level.min(1.0));
+            let filled = |i: &usize| tops[*i] - floor(*i) > 0.002;
+            let mut next = 0;
+            while let Some(start) = (next..tops.len()).find(filled) {
+                let end = (start..tops.len()).find(|i| !filled(i)).unwrap_or(tops.len());
+                next = end;
+                // Straight lines need only their ends.
+                let along = |level: &dyn Fn(usize) -> f32| -> Vec<Point<Pixels>> {
+                    let inner = |i: usize| i > start && i + 1 < end;
+                    let straight = |i: usize| {
+                        (level(i) * 2.0 - level(i - 1) - level(i + 1)).abs() < 1e-4
+                            && (level(i) - level(i - 1)).abs() < 1e-4
+                    };
+                    let bins = (start..end).filter(|&i| !(inner(i) && straight(i)));
+                    let mut points = vec![point(x(start as f32), y(level(start)))];
+                    points.extend(bins.map(|i| point(x(i as f32 + 0.5), y(level(i)))));
+                    points.push(point(x(end as f32), y(level(end - 1))));
+                    points
+                };
+                let mut points = along(&|i| tops[i]);
+                points.extend(along(&floor).into_iter().rev());
+                polygon(&points, color, window);
+            }
+            below = Some(tops);
+        }
+        for (run, highlighted) in &graph.samples {
+            let color = if *highlighted { theme.selected_sample } else { theme.sample };
+            let width = pixel * run.len() as f32;
+            let strip = area(x(run.start as f32), base + px(1.0), width, px(SAMPLES));
+            window.paint_quad(fill(strip, color));
+        }
+    }
+
+    fn paint_selection(
+        &self,
+        full: &Range<f64>,
+        range: &Range<f64>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let font = window.text_style().font();
+        let (b, plot) = (self.bounds, self.plot());
+        let spot = self.mouse.map_or(Spot::Nothing, |at| self.spot(full, at));
+        if let Some(selection) = &self.selection {
+            let (start, end) = (self.x(range, selection.start), self.x(range, selection.end));
+            let mut dim = |from: Pixels, to: Pixels| {
+                window.paint_quad(fill(
+                    area(from, b.top(), to - from, b.size.height),
+                    theme.dimmed_time,
+                ));
+            };
+            dim(plot.left(), start);
+            dim(end, plot.right());
+            for (x, this) in [(start, Spot::Start), (end, Spot::End)] {
+                let color = if spot == this { theme.handle_hover } else { theme.handle };
+                let handle = area(x - px(4.0), b.top(), px(8.0), px(RULER));
+                let handle = fill(handle, color).corner_radii(px(4.0));
+                window.paint_quad(handle.border_widths(px(1.0)).border_color(theme.handle_border));
+            }
+            // How long it is.
+            let label = Label::new(brief_length(selection.end - selection.start), gpui::white());
+            let width = label.width(&font, window) + px(16.0);
+            let middle = start + (end - start) / 2.0;
+            let left =
+                (middle - width / 2.0).clamp(plot.left(), (plot.right() - width).max(plot.left()));
+            let round = Corners {
+                top_left: px(0.0),
+                top_right: px(0.0),
+                bottom_left: px(4.0),
+                bottom_right: px(4.0),
+            };
+            let tag = area(left, b.top() + px(RULER), width, px(24.0));
+            window.paint_quad(fill(tag, theme.accent).corner_radii(round));
+            label.paint(tag.origin + point(px(8.0), px(4.0)), &font, window, cx);
+        }
+        if let Some(center) = self.zoom_button(range) {
+            let hovered = spot == Spot::ZoomButton;
+            let radius = px(ZOOM_BUTTON);
+            let circle = Bounds::new(
+                point(center.x - radius, center.y - radius),
+                size(radius * 2.0, radius * 2.0),
+            );
+            let color = if hovered { theme.zoom_hover } else { theme.zoom };
+            window.paint_quad(
+                fill(circle, color)
+                    .corner_radii(radius)
+                    .border_widths(px(1.0))
+                    .border_color(theme.zoom_border),
+            );
+            // A magnifying glass, with a plus.
+            let at = |x: f32, y: f32| point(center.x + px(x), center.y + px(y));
+            let lens = Bounds::new(at(-7.0, -7.0), size(px(11.0), px(11.0)));
+            let clear = Hsla { a: 0.0, ..theme.text };
+            window.paint_quad(
+                fill(lens, clear)
+                    .corner_radii(px(5.5))
+                    .border_widths(px(1.5))
+                    .border_color(theme.text),
+            );
+            line(&[at(2.6, 2.6), at(7.0, 7.0)], 2.0, theme.text, window);
+            line(&[at(-4.0, -1.5), at(1.0, -1.5)], 1.2, theme.text, window);
+            line(&[at(-1.5, -4.0), at(-1.5, 1.0)], 1.2, theme.text, window);
+        }
+        if let (Some(mouse), Spot::Graph(_) | Spot::Ruler | Spot::Grip) = (self.mouse, spot) {
+            window
+                .paint_quad(fill(area(mouse.x, b.top(), px(1.0), b.size.height), theme.hover_line));
+            let time = self.time_at(full, mouse.x);
+            let pixel = (range.end - range.start) / plot.size.width.as_f32() as f64;
+            let label = Label::new(brief_time(time, pixel * 5.0), gpui::white());
+            let width = label.width(&font, window) + px(12.0);
+            // To the other side if there is no room.
+            let room = mouse.x + width < b.right();
+            let left = if room { mouse.x + px(1.0) } else { mouse.x - width };
+            let tag = area(left, b.top(), width, px(RULER - 1.0));
+            window.paint_quad(fill(tag, theme.time_label).corner_radii(px(3.0)));
+            label.paint(tag.origin + point(px(6.0), px(1.5)), &font, window, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blurring_keeps_what_there_is() {
+        let mut values = vec![0.0; 21];
+        values[10] = 1.0;
+        blur(&mut values, 3);
+        assert!((values.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!((values[7] - 1.0 / 7.0).abs() < 1e-6 && values[6].abs() < 1e-6, "{values:?}");
+        let mut flat = vec![0.5; 4];
+        blur(&mut flat, 3);
+        assert!(flat.iter().all(|v| (v - 0.5).abs() < 1e-6), "{flat:?}");
+    }
+
+    #[test]
+    fn runs_of_values() {
+        assert_eq!(runs(&[0, 1, 1, 2, 0, 1]), [(1..3, 1), (3..4, 2), (5..6, 1)]);
+        assert!(runs(&[]).is_empty());
+    }
+}

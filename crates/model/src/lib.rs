@@ -6,6 +6,7 @@
 //! time, over the nodes of a view.
 
 pub mod commands;
+pub mod cursor;
 pub mod inverted;
 pub mod layout;
 pub mod paths;
@@ -14,6 +15,7 @@ pub mod stats;
 pub mod synthetic;
 pub mod text;
 pub mod tree;
+pub mod treeview;
 pub mod view;
 
 pub use paths::PathTable;

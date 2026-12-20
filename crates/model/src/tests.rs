@@ -1,7 +1,9 @@
 use crate::inverted::{InvertedId, InvertedTree};
-use crate::layout::{Chart, Span, activity, pauses};
+use crate::layout::{Chart, Span, activity, activity_layers, pauses};
+use crate::state::{Selection, State};
+use crate::text::{brief_length, brief_time, round_times};
 use crate::tree::CallTree;
-use crate::view::{Transform, View, ViewOptions};
+use crate::view::{Transform, View, ViewOptions, match_ranges};
 use crate::{Frame, Func, FuncId, Marker, MarkerKind, Mode, Profile, Thread, stats, synthetic};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -412,4 +414,48 @@ fn callers_and_callees_merge() {
     let callers = stats::merged_callers(&view, &tree, b);
     assert_eq!(text(&callers), ["b 1 5", "ba 3 3", "bd 1 1"]);
     assert_eq!((callers.tree.weight, callees.tree.weight), (5.0, 5.0));
+}
+
+#[test]
+fn activity_is_split_in_layers() {
+    let p = letters(&[&["a", "ab", "", "b"]]);
+    let view = View::new(&p, &ViewOptions::default());
+    let thread = &p.threads[0];
+    let running = |i: usize| view.node(thread.stacks[i]).map_or(0, |n| view.func(n) as usize);
+    let layers = activity_layers(&p, thread, &(0.0..4.0), 2, 2, running);
+    assert_eq!(layers, [[0.5, 0.0], [0.5, 0.5]]);
+    assert_eq!(activity(&p, thread, &(0.0..4.0), 2), [1.0, 0.5]);
+}
+
+#[test]
+fn nodes_below_a_path() {
+    let p = letters(&[&["ab", "abc", "b", "cab"]]);
+    let state = State::new(p, Selection { threads: vec![0], range: None }, ViewOptions::default());
+    let below = |path: &[FuncId], inverted| -> Vec<String> {
+        let below = state.nodes_below(path, inverted);
+        let ids = (0..below.len()).filter(|&id| below[id]);
+        let name = |id: usize| state.view.nodes.items(id as u32);
+        ids.map(|id| name(id).into_iter().map(|f| state.label(f)).collect()).collect()
+    };
+    assert_eq!(below(&[0, 1], false), ["ab", "abc"]);
+    assert_eq!(below(&[1], false), ["b"]);
+    assert!(below(&[2, 1], false).is_empty());
+    assert_eq!(below(&[1, 0], true), ["ab", "cab"]);
+    assert_eq!(below(&[1], true), ["ab", "b", "cab"]);
+}
+
+#[test]
+fn times_in_brief() {
+    let brief = [0.0, 0.06, 6.71, 444.0, 999.7, 2081.0, 61_000.0, 120_000.0].map(brief_length);
+    assert_eq!(brief, ["0ms", "60µs", "6.7ms", "444ms", "1.0s", "2.1s", "1min1s", "2min"]);
+    assert_eq!(brief_time(800.0, 200.0), "800ms");
+    assert_eq!(brief_time(1000.0, 200.0), "1.0s");
+    let (times, step) = round_times(&(150.0..900.0), 130.0);
+    assert_eq!((times, step), (vec![200.0, 400.0, 600.0, 800.0], 200.0));
+}
+
+#[test]
+fn where_matches_are() {
+    assert_eq!(match_ranges("AB, b", "cabAb"), [1..3, 3..5]);
+    assert!(match_ranges(" ,", "cab").is_empty());
 }
