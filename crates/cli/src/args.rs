@@ -41,7 +41,7 @@ pub enum Command {
     Gui(Gui),
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Input {
     /// The profile, or - for the standard input
     pub file: PathBuf,
@@ -228,6 +228,8 @@ pub struct Export {
 pub struct Tui {
     /// The profile, or - for the standard input
     pub file: PathBuf,
+    /// Another profile, to compare with the first, as after a change
+    pub new: Option<PathBuf>,
     /// Which event to show, if perf recorded several [default: the most common]
     #[arg(long, value_name = "NAME")]
     pub event: Option<String>,
@@ -241,6 +243,8 @@ pub struct Tui {
 pub struct Gui {
     /// The profile, or - for the standard input
     pub file: PathBuf,
+    /// Another profile, to compare with the first, as after a change
+    pub new: Option<PathBuf>,
     /// Which event to show, if perf recorded several [default: the most common]
     #[arg(long, value_name = "NAME")]
     pub event: Option<String>,

@@ -1,6 +1,8 @@
 //! A window to explore a profile, alike the Firefox Profiler.
 //!
-//! Usage: prof-gui [--event NAME] FILE
+//! Usage: prof-gui [--event NAME] FILE [NEW]
+//!
+//! With two files, it compares them, as before and after a change.
 
 use gpui::{
     App, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px, size,
@@ -12,15 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: prof-gui [--event NAME] FILE";
+const USAGE: &str = "Usage: prof-gui [--event NAME] FILE [NEW]";
 
 struct Arguments {
     file: PathBuf,
+    /// A profile to compare with the first.
+    new: Option<PathBuf>,
     event: Option<String>,
 }
 
 fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Arguments, String> {
-    let (mut file, mut event) = (None, None);
+    let (mut file, mut new, mut event) = (None, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -31,18 +35,22 @@ fn arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Argum
             Some(option) if option.starts_with('-') && option != "-" => {
                 return Err(format!("unknown option {option}"));
             }
-            _ if file.is_some() => return Err("only one file can be opened".into()),
+            _ if new.is_some() => return Err("only two files can be compared".into()),
+            _ if file.is_some() => new = Some(PathBuf::from(arg)),
             _ => file = Some(PathBuf::from(arg)),
         }
     }
-    Ok(Arguments { file: file.ok_or("which file?")?, event })
+    Ok(Arguments { file: file.ok_or("which file?")?, new, event })
 }
 
 fn read(arguments: &Arguments) -> Result<State, String> {
     let options = formats::Options { event: arguments.event.clone() };
-    let profile =
-        formats::read_file(&arguments.file, &options).map_err(|error| format!("{error:#}"))?;
-    let selection = Selection::all(&profile);
+    let read = |file| formats::read_file(file, &options).map_err(|error| format!("{error:#}"));
+    let mut profile = read(&arguments.file)?;
+    if let Some(new) = &arguments.new {
+        profile = model::diff::merge(profile, read(new)?);
+    }
+    let selection = Selection::first(&profile);
     Ok(State::new(profile, selection, ViewOptions::default()))
 }
 
@@ -76,7 +84,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let title = title(&arguments.file);
+    let mut title = title(&arguments.file);
+    if let Some(new) = &arguments.new {
+        title = format!("{title} → {}", self::title(new));
+    }
     // Read while the window system gets ready.
     let reader = std::thread::spawn(move || read(&arguments));
     gpui_platform::application().run(move |cx: &mut App| {

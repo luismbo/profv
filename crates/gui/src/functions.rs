@@ -259,7 +259,10 @@ impl Viewer {
             .w_full()
             .flex()
             .child(list)
-            .child(self.render_sandwich(theme, cx))
+            // Its graphs can't show comparisons.
+            .when(!self.state.tree.is_comparison(), |this| {
+                this.child(self.render_sandwich(theme, cx))
+            })
             .into_any_element()
     }
 

@@ -392,6 +392,11 @@ impl App {
                 }
                 self.place = Place::CallTree;
             }
+            Command::FlameGraph | Command::StackChart | Command::Callers
+                if self.state.tree.is_comparison() =>
+            {
+                self.message = COMPARISON.into();
+            }
             Command::FlameGraph => self.show_flame_graph(),
             Command::FunctionList => {
                 let func = self.selected();
@@ -982,6 +987,12 @@ impl App {
         self.flame.restore(&self.state, &shown.flame);
         self.functions.update(&self.state, self.search.as_ref().map(|_| &*self.matching));
         self.markers.update(&self.state, self.search.as_deref());
+        let graph = matches!(self.place, Place::FlameGraph | Place::StackChart | Place::Callers);
+        if graph && self.state.tree.is_comparison() {
+            self.callers = None;
+            self.place = Place::CallTree;
+            self.message = COMPARISON.into();
+        }
         if self.place == Place::StackChart {
             self.update_stack_chart();
         }
@@ -995,6 +1006,9 @@ impl App {
         }
     }
 }
+
+/// Why some views don't show comparisons.
+const COMPARISON: &str = "The call tree and the function list show comparisons, but graphs can't";
 
 /// Change `text` as `key` does when typing, and return whether it did.
 fn edit(text: &mut String, key: &str) -> bool {

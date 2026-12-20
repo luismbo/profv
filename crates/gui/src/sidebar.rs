@@ -129,7 +129,7 @@ impl Viewer {
             weight => weight_text(weight, unit),
         };
         let percent = |part: f64, whole: f64| match (part / whole * 100.0).round() {
-            p if p.is_finite() && p > 0.0 => format!("{p}%"),
+            p if p.is_finite() && p != 0.0 => format!("{p}%"),
             _ => "—".to_owned(),
         };
         let whole = self.state.tree.weight;

@@ -22,12 +22,14 @@ const ICON: f32 = 20.0;
 /// Where names start: the columns before them, and the lines between.
 pub const NAMES: f32 = PERCENT + TOTAL + OWN + ICON + 3.0;
 
-/// `percent` with two digits, if they matter.
+/// `percent` with two digits, if they matter. It is less than nothing for
+/// what shrank in comparisons.
 pub fn percent_text(percent: f64) -> String {
-    match percent {
-        p if p >= 9.95 => format!("{p:.0}%"),
-        p if p >= 0.095 => format!("{p:.1}%"),
-        p if p > 0.0 => format!("{p:.2}%"),
+    let sign = if percent < 0.0 { "-" } else { "" };
+    match percent.abs() {
+        p if p >= 9.95 => format!("{sign}{p:.0}%"),
+        p if p >= 0.095 => format!("{sign}{p:.1}%"),
+        p if p > 0.0 => format!("{sign}{p:.2}%"),
         _ => "0%".into(),
     }
 }

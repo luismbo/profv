@@ -30,7 +30,7 @@ impl Screen {
         let mut cx = HeadlessAppContext::with_platform(fonts, Arc::new(()), move || {
             if draw { gpui_platform::current_headless_renderer() } else { Ok(None) }
         });
-        let selection = Selection::all(&profile);
+        let selection = Selection::first(&profile);
         let state = State::new(profile, selection, ViewOptions::default());
         let window = cx
             .open_window(size(px(width), px(height)), |window, cx| {
@@ -818,7 +818,20 @@ fn pictures() {
         return;
     };
     let directory = Path::new(&directory);
-    let read = || formats::read_file(Path::new(&file), &formats::Options::default()).unwrap();
+    let read = |file: &std::ffi::OsStr| {
+        formats::read_file(Path::new(file), &formats::Options::default()).unwrap()
+    };
+    if let Some(new) = std::env::var_os("PROFILE_NEW") {
+        // Only what comparisons show.
+        let mut s = Screen::new(model::diff::merge(read(&file), read(&new)), 1280.0, 800.0, true);
+        s.picture(&directory.join("compare.png"));
+        s.keys("3");
+        s.picture(&directory.join("compare-functions.png"));
+        s.keys("2");
+        s.picture(&directory.join("compare-flame.png"));
+        return;
+    }
+    let read = || read(&file);
     let mut s = Screen::new(read(), 1280.0, 800.0, true);
     s.picture(&directory.join("start.png"));
     s.drag(s.in_track(0, 0.35), s.in_track(0, 0.6));
@@ -860,4 +873,25 @@ fn pictures() {
     s.picture(&directory.join("stack-markers.png"));
     s.keys("6 down down");
     s.picture(&directory.join("marker-sidebar.png"));
+}
+
+#[test]
+fn comparisons() {
+    let mut new = profile();
+    // Main runs e twice as long, and calls d no more.
+    for stack in &mut new.threads[0].stacks[4..6] {
+        *stack = new.stacks.intern_path([0, 4]);
+    }
+    let mut s = Screen::new(model::diff::merge(profile(), new), 1000.0, 600.0, false);
+    let comparison = s.read(|v| v.state.profile.comparison);
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [comparison.unwrap()]);
+    s.keys("right");
+    // What changed most first.
+    assert_eq!(s.rows(), ["a 0", " d* -2", " e 2", " b 0", "b 0", "e 0"]);
+    // Graphs can't show it.
+    s.keys("2");
+    assert_eq!(s.read(|v| v.tab), Tab::CallTree);
+    assert!(s.read(|v| v.message.clone()).unwrap().contains("graphs can't"));
+    assert_eq!(crate::tree::percent_text(-12.5), "-12%");
+    assert_eq!(crate::tree::percent_text(-0.5), "-0.5%");
 }

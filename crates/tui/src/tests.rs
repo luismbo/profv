@@ -812,3 +812,53 @@ fn export() {
     assert!(app.message.contains("must end in"), "{}", app.message);
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn comparison() {
+    let old = example().state.profile;
+    let after = ["main;parse;read", "main;write", "main;write", "main;alloc"];
+    let new = app(&[("main", &after)]).state.profile;
+    let merged = model::diff::merge(old, new);
+    let selection = Selection::first(&merged);
+    let mut app = App::new(State::new(merged, selection, ViewOptions::default()));
+    let lines = screen(&mut app);
+    assert_eq!(
+        lines[0],
+        " Call tree: changes from 6 samples, thread \"Comparison\", before to after"
+    );
+    assert_eq!(
+        &lines[2..7],
+        [
+            "         2  33.3%          - ▾ main",
+            "         3  50.0%          3     write",
+            "      -1.5 -25.0%          -   ▸ parse",
+            "       0.5   8.3%        0.5     alloc",
+            "        -2 -33.3%          - ▸ run",
+        ]
+    );
+    press(&mut app, "2");
+    assert!(screen(&mut app).iter().any(|line| line.contains("graphs can't")));
+    assert!(screen(&mut app)[0].starts_with(" Call tree"));
+    press(&mut app, "3");
+    let lines = screen(&mut app);
+    let names: Vec<_> = lines[2..6].iter().map(|line| line.rsplit(' ').next().unwrap()).collect();
+    assert_eq!(names, ["write", "libwait", "libpoll", "alloc"]);
+}
+
+#[test]
+fn timed_comparison() {
+    let old = timed().state.profile;
+    let mut new = timed().state.profile;
+    new.threads[0].stacks.truncate(6);
+    new.threads[0].times.truncate(6);
+    let merged = model::diff::merge(old, new);
+    let selection = Selection::first(&merged);
+    let mut app = App::new(State::new(merged, selection, ViewOptions::default()));
+    let lines = screen_of(&mut app, 108, 30);
+    let row = |name: &str| lines.iter().find(|line| line.starts_with(name)).unwrap().clone();
+    // Samples start when they did in each profile.
+    assert_eq!(row("Old: main").matches('▇').count(), 95);
+    assert_eq!(row("New: main").matches('▇').count(), 57);
+    assert_eq!(row("Comparison").matches('▇').count(), 95);
+    assert!(lines[0].contains("thread \"Comparison\", before to after"), "{}", lines[0]);
+}

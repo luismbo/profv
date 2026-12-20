@@ -36,13 +36,15 @@ impl FunctionList {
     }
 
     fn sort_rows(&mut self, state: &State) {
+        // In comparisons, by how much they changed.
+        let (own, total) = (|row: &FuncStats| row.own.abs(), |row: &FuncStats| row.total.abs());
         match self.sort {
-            Sort::Own => {
-                self.rows.sort_by(|a, b| b.own.total_cmp(&a.own).then(b.total.total_cmp(&a.total)))
-            }
-            Sort::Total => {
-                self.rows.sort_by(|a, b| b.total.total_cmp(&a.total).then(b.own.total_cmp(&a.own)))
-            }
+            Sort::Own => self
+                .rows
+                .sort_by(|a, b| own(b).total_cmp(&own(a)).then(total(b).total_cmp(&total(a)))),
+            Sort::Total => self
+                .rows
+                .sort_by(|a, b| total(b).total_cmp(&total(a)).then(own(b).total_cmp(&own(a)))),
             Sort::Name => self.rows.sort_by_key(|row| state.label(row.func).to_lowercase()),
         }
     }

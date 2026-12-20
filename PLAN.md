@@ -187,8 +187,13 @@ pinned, and code that uses it stays in the `gui` crate.
    their share of each profile changed, or with `--absolute` their amounts,
    with the options of other reports applied to both; functions are the same
    if their names and groups are. `diff --tree` merges both call trees by
-   paths of functions, with the calls that changed most first. Still to do:
-   comparisons in the TUI and GUI.
+   paths of functions, with the calls that changed most first. `tui OLD NEW`
+   and `gui OLD NEW` merge both profiles as the Firefox Profiler does: the
+   threads of each, both starting at 0, and a "Comparison" thread where old
+   samples weigh less than nothing, shown first. Weights become milliseconds
+   if both have intervals, or else new samples are scaled to weigh as much
+   in all as the old ones. Its call tree and function list show changes,
+   biggest first, with percentages of the old profile; graphs refuse it.
 
 ## Risks
 

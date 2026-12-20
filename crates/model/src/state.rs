@@ -22,6 +22,15 @@ impl Selection {
         Selection { threads: (0..profile.threads.len()).collect(), range: None }
     }
 
+    /// What to show first: the thread that compares two profiles, if there
+    /// is one, or else all.
+    pub fn first(profile: &Profile) -> Self {
+        match profile.comparison {
+            Some(thread) => Selection { threads: vec![thread], range: None },
+            None => Selection::all(profile),
+        }
+    }
+
     pub fn text(&self, profile: &Profile) -> String {
         let mut text = match self.threads[..] {
             [thread] => format!("thread {:?}", profile.threads[thread].name),
@@ -123,7 +132,7 @@ impl State {
         let mut node = None;
         for &func in path {
             let next = self.view.nodes.find(node, func);
-            let Some(next) = next.filter(|&id| self.tree.total[id as usize] > 0.0) else { break };
+            let Some(next) = next.filter(|&id| self.tree.has_samples(id)) else { break };
             node = Some(next);
         }
         node
@@ -134,7 +143,8 @@ impl State {
         let nodes = (0..self.view.nodes.len() as NodeId).filter(|&id| self.view.func(id) == func);
         // Among equals, the first.
         let total = |id: NodeId| self.tree.total[id as usize];
-        nodes.filter(|&id| total(id) > 0.0).rev().max_by(|&a, &b| total(a).total_cmp(&total(b)))
+        let nodes = nodes.filter(|&id| self.tree.has_samples(id));
+        nodes.rev().max_by(|&a, &b| total(a).abs().total_cmp(&total(b).abs()))
     }
 
     /// Whether each call node is the one at `path`, or is below it. In inverted
@@ -213,7 +223,10 @@ impl State {
         let profile = &self.profile;
         let total: f64 = profile.threads.iter().map(|t| t.total()).sum();
         let mut text = self.weight_text(self.tree.weight);
-        if self.tree.weight != total {
+        if self.tree.is_comparison() {
+            // Percentages are of the old profile.
+            text = format!("changes from {text}");
+        } else if self.tree.weight != total {
             text.push_str(&format!(" of {}", self.weight_text(total)));
         }
         text.push_str(&format!(" {}", unit_name(profile.unit)));
@@ -221,6 +234,9 @@ impl State {
             text.push_str(&format!(" of {event}"));
         }
         text.push_str(&format!(", {}", self.selection.text(profile)));
+        if self.tree.is_comparison() {
+            text.push_str(", before to after");
+        }
         text
     }
 

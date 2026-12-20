@@ -2,7 +2,7 @@
 
 use crate::args::{Callers, Command, Diff, Gui, Info, Input, Markers, Report, Tree};
 use crate::output::*;
-use crate::selection::{find_function, open, parse_time, select, shown};
+use crate::selection::{find_function, open, parse_time, select, shown, shown_or_compared};
 use anyhow::{Context, Result, bail};
 use clap::ArgMatches;
 use model::inverted::InvertedTree;
@@ -38,7 +38,15 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Tui(options) => {
             let input =
                 Input { file: options.file.clone(), event: options.event.clone(), json: false };
-            tui::run(shown(&input, &options.samples, &options.stacks, matches)?)?;
+            let compared =
+                options.new.as_ref().map(|new| Input { file: new.clone(), ..input.clone() });
+            tui::run(shown_or_compared(
+                &input,
+                compared.as_ref(),
+                &options.samples,
+                &options.stacks,
+                matches,
+            )?)?;
             Ok(String::new())
         }
         Command::Gui(options) => {
@@ -58,7 +66,11 @@ fn start_gui(options: &Gui) -> Result<()> {
     if let Some(event) = &options.event {
         command.arg("--event").arg(event);
     }
-    let status = command.arg(&options.file).status();
+    command.arg(&options.file);
+    if let Some(new) = &options.new {
+        command.arg(new);
+    }
+    let status = command.status();
     let status = status.with_context(|| format!("can't start {}", program.display()))?;
     // It said what went wrong.
     std::process::exit(status.code().unwrap_or(1))

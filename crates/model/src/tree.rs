@@ -47,8 +47,11 @@ pub struct CallTree {
     /// Of those that end there.
     pub own: Vec<f64>,
     pub total: Vec<f64>,
-    /// Of all samples shown.
+    /// Of all samples shown, or in a comparison, of those of the old profile.
     pub weight: f64,
+    /// In a comparison, where old samples weigh less than nothing, the total
+    /// of what they weigh either way, which says if there are samples.
+    magnitude: Option<Vec<f64>>,
     callees: Arc<Callees>,
 }
 
@@ -62,17 +65,47 @@ impl CallTree {
     ) -> Self {
         let n = view.nodes.len();
         let mut own = vec![0.0; n];
-        let mut weight = 0.0;
+        let mut magnitude = Vec::new();
+        let (mut weight, mut old) = (0.0, 0.0);
         for &thread in threads {
             let thread = &profile.threads[thread];
             for i in thread.samples_in(range) {
                 if let Some(node) = view.node(thread.stacks[i]) {
-                    own[node as usize] += thread.weight(i);
-                    weight += thread.weight(i);
+                    let w = thread.weight(i);
+                    own[node as usize] += w;
+                    weight += w;
+                    if w < 0.0 {
+                        old -= w;
+                        if magnitude.is_empty() {
+                            magnitude = own.iter().map(|w: &f64| w.abs()).collect();
+                            magnitude[node as usize] = 0.0;
+                        }
+                    }
+                    if !magnitude.is_empty() {
+                        magnitude[node as usize] += w.abs();
+                    }
                 }
             }
         }
-        Self::of_own(view, own, weight)
+        if magnitude.is_empty() {
+            return Self::of_own(view, own, weight);
+        }
+        let mut tree = Self::of_own(view, own, old);
+        tree.magnitude = Some(Self::of_own(view, magnitude, 0.0).total);
+        tree
+    }
+
+    /// Whether node `id` has samples.
+    pub fn has_samples(&self, id: NodeId) -> bool {
+        match &self.magnitude {
+            Some(magnitude) => magnitude[id as usize] > 0.0,
+            None => self.total[id as usize] > 0.0,
+        }
+    }
+
+    /// Whether old samples weigh less than nothing, to compare profiles.
+    pub fn is_comparison(&self) -> bool {
+        self.magnitude.is_some()
     }
 
     /// The tree of nodes where samples weighing `own`, `weight` in all, end.
@@ -86,7 +119,7 @@ impl CallTree {
                 total[prefix as usize] += total[id];
             }
         }
-        CallTree { own, total, weight, callees: view.callees.clone() }
+        CallTree { own, total, weight, magnitude: None, callees: view.callees.clone() }
     }
 
     /// The callees of `node`, or the roots, whether they have samples or not.
@@ -98,14 +131,14 @@ impl CallTree {
     /// total. They are sorted here, as most are never looked at.
     pub fn children(&self, node: Option<NodeId>) -> Vec<NodeId> {
         let callees = self.callees.of(node).iter().copied();
-        let mut children: Vec<_> = callees.filter(|&id| self.total[id as usize] > 0.0).collect();
-        children.sort_unstable_by(|&a, &b| {
-            self.total[b as usize].total_cmp(&self.total[a as usize]).then(a.cmp(&b))
-        });
+        let mut children: Vec<_> = callees.filter(|&id| self.has_samples(id)).collect();
+        // In comparisons, what changed most.
+        let total = |id: NodeId| self.total[id as usize].abs();
+        children.sort_unstable_by(|&a, &b| total(b).total_cmp(&total(a)).then(a.cmp(&b)));
         children
     }
 
     pub fn has_children(&self, node: NodeId) -> bool {
-        self.callees.of(Some(node)).iter().any(|&id| self.total[id as usize] > 0.0)
+        self.callees.of(Some(node)).iter().any(|&id| self.has_samples(id))
     }
 }

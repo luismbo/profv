@@ -42,7 +42,7 @@ fn parse_range(text: &str, full: &Range<f64>) -> Result<Range<f64>> {
 
 /// The threads and time that the options choose.
 pub fn select(profile: &Profile, options: &Samples) -> Result<Selection> {
-    let mut selection = Selection::all(profile);
+    let mut selection = Selection::first(profile);
     if !options.thread.is_empty() {
         selection.threads.clear();
         for wanted in &options.thread {
@@ -170,7 +170,21 @@ pub fn shown(
     stacks: &Stacks,
     matches: &ArgMatches,
 ) -> Result<State> {
+    shown_or_compared(input, None, samples, stacks, matches)
+}
+
+/// What to show of `input`, or of its comparison with `new`.
+pub fn shown_or_compared(
+    input: &Input,
+    new: Option<&Input>,
+    samples: &Samples,
+    stacks: &Stacks,
+    matches: &ArgMatches,
+) -> Result<State> {
     let mut profile = open(input)?;
+    if let Some(new) = new {
+        profile = model::diff::merge(profile, open(new)?);
+    }
     let mut labels = profile.labels();
     let selection = select(&profile, samples)?;
     let transforms = transforms(&mut profile, &mut labels, stacks, matches)?;

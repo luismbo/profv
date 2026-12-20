@@ -210,6 +210,9 @@ pub struct Profile {
     pub group_label: String,
     /// What else there is to say about reading the file.
     pub warnings: Vec<String>,
+    /// If it compares two profiles, the thread whose old samples weigh less
+    /// than nothing: see `diff::merge`.
+    pub comparison: Option<usize>,
 }
 
 impl Profile {

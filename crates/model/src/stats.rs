@@ -23,6 +23,8 @@ pub fn functions(profile: &Profile, view: &View, tree: &CallTree) -> Vec<FuncSta
     // Visit the tree depth first. Each function counts where it is outermost,
     // which is where it is not yet open.
     let mut open = vec![0u32; profile.funcs.len()];
+    // In comparisons, totals can be 0 for functions with samples.
+    let mut seen = vec![false; profile.funcs.len()];
     enum Step {
         Enter(NodeId),
         Leave(FuncId),
@@ -32,9 +34,10 @@ pub fn functions(profile: &Profile, view: &View, tree: &CallTree) -> Vec<FuncSta
     while let Some(step) = steps.pop() {
         match step {
             Step::Leave(func) => open[func as usize] -= 1,
-            Step::Enter(node) if tree.total[node as usize] == 0.0 => {}
+            Step::Enter(node) if !tree.has_samples(node) => {}
             Step::Enter(node) => {
                 let func = view.func(node);
+                seen[func as usize] = true;
                 own[func as usize] += tree.own[node as usize];
                 if open[func as usize] == 0 {
                     total[func as usize] += tree.total[node as usize];
@@ -46,7 +49,7 @@ pub fn functions(profile: &Profile, view: &View, tree: &CallTree) -> Vec<FuncSta
         }
     }
     let mut stats: Vec<_> = (0..profile.funcs.len())
-        .filter(|&f| total[f] != 0.0)
+        .filter(|&f| seen[f])
         .map(|f| FuncStats { func: f as FuncId, own: own[f], total: total[f] })
         .collect();
     stats.sort_by(|a, b| {

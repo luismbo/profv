@@ -160,6 +160,9 @@ pub struct Viewer {
 
 /// Threads to show at first: the first that did something.
 fn first_thread(timeline: &Timeline, profile: &Profile) -> Vec<usize> {
+    if let Some(thread) = profile.comparison {
+        return vec![thread];
+    }
     let mut tracks = timeline.tracks.iter().map(|track| track.thread);
     match tracks.find(|&thread| profile.threads[thread].total() > 0.0) {
         Some(thread) => vec![thread],
@@ -261,6 +264,10 @@ impl Viewer {
             }
         }
         self.restore_graphs(&flame);
+        if self.tab.is_graph() && self.state.tree.is_comparison() {
+            self.tab = Tab::CallTree;
+            self.message = Some(COMPARISON.into());
+        }
     }
 
     /// Show the graphs of the samples that there are now, at `flame`.
@@ -277,6 +284,10 @@ impl Viewer {
     }
 
     fn show_tab(&mut self, tab: Tab) {
+        if tab.is_graph() && self.state.tree.is_comparison() {
+            self.message = Some(COMPARISON.into());
+            return;
+        }
         self.tab = tab;
         self.graphs.mouse = None;
         self.show_selected();
@@ -1105,6 +1116,9 @@ fn checkbox(
         )
         .child(text)
 }
+
+/// Why some tabs don't show comparisons.
+const COMPARISON: &str = "The call tree and the function list show comparisons, but graphs can't";
 
 pub fn scroll_delta(e: &ScrollEvent) -> (f32, f32) {
     match e.delta {
