@@ -56,8 +56,7 @@ impl Viewer {
         if let Some(tooltip) = self.sample_tooltip(theme, window) {
             return Some(tooltip);
         }
-        if let Some((amount, name, details)) = self.marker_tooltip() {
-            let mouse = self.marker_views.mouse?;
+        if let Some((mouse, amount, name, details)) = self.marker_tooltip() {
             let header = header(amount, None, name, theme);
             return Some(frame(mouse, header, None, details, theme, window));
         }

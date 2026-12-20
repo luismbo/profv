@@ -655,7 +655,7 @@ fn the_marker_chart() {
     // Below the title of its kind.
     let at = point(x, top + px(24.0));
     s.go(at, false);
-    let tooltip = s.read(|v| v.marker_tooltip().map(|(amount, name, _)| (amount, name)));
+    let tooltip = s.read(|v| v.marker_tooltip().map(|(_, amount, name, _)| (amount, name)));
     assert_eq!(tooltip, Some(("20ms".into(), "GC".into())));
     s.go(point(x, top + px(8.0)), false);
     assert_eq!(s.read(|v| v.marker_tooltip()), None);
@@ -766,6 +766,38 @@ fn tooltips_of_samples() {
 }
 
 #[test]
+fn markers_above_the_stack_chart() {
+    let mut s = screen();
+    s.keys("4");
+    let before = s.in_box("ab").y;
+    s.keys("e");
+    assert!(s.read(|v| v.graphs.stack.markers));
+    // There is a lane of markers above.
+    assert_eq!(s.in_box("ab").y - before, px(16.0));
+    let top = s.read(|v| v.graphs.bounds.top());
+    let at = point(s.in_track(0, 0.7).x, top + px(8.0));
+    s.go(at, false);
+    let tooltip = s.read(|v| v.marker_tooltip().map(|(_, _, name, _)| name));
+    assert_eq!(tooltip, Some("GC".into()));
+    assert_eq!(s.read(|v| v.hovered(at)), None);
+    s.press(at, MouseButton::Left, Modifiers::default());
+    s.event(MouseUpEvent {
+        position: at,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    assert_eq!(s.shown(), Some((60.0, 80.0)));
+    s.keys("u e");
+    assert_eq!(s.in_box("ab").y, before);
+    // The table has a sidebar with what the marker selected is.
+    s.keys("6");
+    assert!(s.read(|v| v.sidebar_open[Tab::MarkerTable as usize]));
+    let (_, name, details) = s.read(|v| v.marker_details(v.markers.selected().unwrap()));
+    assert_eq!((name.as_str(), details.last().unwrap().1.as_str()), ("GC", "GC"));
+}
+
+#[test]
 fn pictures() {
     let (Some(directory), Some(file)) = (std::env::var_os("PICTURES"), std::env::var_os("PROFILE"))
     else {
@@ -809,4 +841,8 @@ fn pictures() {
     s.picture(&directory.join("sample.png"));
     s.click(point(bounds.left() + px(20.0), bounds.top() + px(8.0)));
     s.picture(&directory.join("tracks.png"));
+    s.keys("escape 4 e");
+    s.picture(&directory.join("stack-markers.png"));
+    s.keys("6 down down");
+    s.picture(&directory.join("marker-sidebar.png"));
 }

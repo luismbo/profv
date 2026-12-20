@@ -208,7 +208,7 @@ impl Viewer {
             marker_views: MarkerViews::default(),
             marker_filter,
             marker_list: UniformListScrollHandle::new(),
-            sidebar_open: Tab::ALL.map(|(tab, ..)| tab == Tab::CallTree),
+            sidebar_open: Tab::ALL.map(|(tab, ..)| matches!(tab, Tab::CallTree | Tab::MarkerTable)),
             timeline,
             filter,
             focus,
@@ -957,32 +957,15 @@ impl Viewer {
         bar(25.0, theme)
             .bg(theme.raised)
             .when(self.tab == Tab::CallTree, |this| {
-                this.child(
-                    div()
-                        .id("invert")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(11.0))
-                        .child(
-                            div()
-                                .size(px(13.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(2.0))
-                                .border_1()
-                                .border_color(theme.arrow)
-                                .text_size(px(10.0))
-                                .when(inverted, |this| {
-                                    this.bg(theme.chosen).text_color(gpui::white()).child("✓")
-                                }),
-                        )
-                        .child("Invert call stack")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.run(Command::Invert, window, cx);
-                        })),
-                )
+                this.child(checkbox("invert", "Invert call stack", inverted, theme).on_click(
+                    cx.listener(|this, _, window, cx| this.run(Command::Invert, window, cx)),
+                ))
+            })
+            .when(self.tab == Tab::StackChart, |this| {
+                let shown = self.graphs.stack.markers;
+                this.child(checkbox("markers", "Show markers", shown, theme).on_click(
+                    cx.listener(|this, _, window, cx| this.run(Command::ChartMarkers, window, cx)),
+                ))
             })
             .children(only.map(|only| div().px(px(11.0)).text_color(theme.dim_text).child(only)))
             .child(div().flex_1())
@@ -1081,6 +1064,34 @@ impl Viewer {
                 )
             })
     }
+}
+
+/// A box to tick, and what it is for.
+fn checkbox(
+    id: &'static str,
+    text: &'static str,
+    checked: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(11.0))
+        .child(
+            div()
+                .size(px(13.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(2.0))
+                .border_1()
+                .border_color(theme.arrow)
+                .text_size(px(10.0))
+                .when(checked, |this| this.bg(theme.chosen).text_color(gpui::white()).child("✓")),
+        )
+        .child(text)
 }
 
 pub fn scroll_delta(e: &ScrollEvent) -> (f32, f32) {

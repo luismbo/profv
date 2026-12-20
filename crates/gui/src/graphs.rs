@@ -1,6 +1,7 @@
 //! The flame graph and the stack chart: their boxes, and what keys and the
 //! mouse do to them.
 
+use crate::markers::{Spots, colors, merge_thin, names_of, paint_spots, place_lane};
 use crate::paint::area;
 use crate::theme::{Category, ROW, Theme};
 use crate::timeline::{LABELS, MARGIN};
@@ -12,7 +13,9 @@ use gpui::{
 };
 use model::commands::Command;
 use model::flame::FlameGraph;
+use model::markers::{self, Lane};
 use model::stack::StackChart;
+use model::state::Selection;
 use model::{FuncId, NodeId, Profile};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -45,6 +48,13 @@ pub struct Graphs {
     /// By depth, what each column shows.
     columns: HashMap<usize, Rc<Columns>>,
     columns_key: Option<ColumnsKey>,
+    /// The lanes of markers above the stack chart, and what they are of.
+    marker_lanes: Rc<Vec<Lane>>,
+    marker_lanes_of: Option<(Selection, usize)>,
+    marker_spots: Spots,
+    marker_thin: Vec<Bounds<Pixels>>,
+    /// The marker clicked in the stack chart.
+    pub marker: Option<usize>,
 }
 
 /// A box to draw, or several that are a pixel wide and look like one.
@@ -70,9 +80,12 @@ impl Graphs {
     pub fn new() -> Self {
         let mut flame = FlameGraph::new();
         flame.flipped = true;
+        // As in the Firefox Profiler, markers are not shown at first.
+        let mut stack = StackChart::new();
+        stack.markers = false;
         Graphs {
             flame,
-            stack: StackChart::new(),
+            stack,
             flame_scrolled: 0.0,
             stack_scrolled: 0.0,
             bounds: Bounds::default(),
@@ -81,6 +94,11 @@ impl Graphs {
             reveal: true,
             columns: HashMap::new(),
             columns_key: None,
+            marker_lanes: Rc::default(),
+            marker_lanes_of: None,
+            marker_spots: Vec::new(),
+            marker_thin: Vec::new(),
+            marker: None,
         }
     }
 
@@ -115,16 +133,24 @@ impl Graphs {
         tab == Tab::FlameGraph && self.flame.flipped
     }
 
+    /// How many pixels markers take above the stack chart.
+    fn above(&self, tab: Tab) -> f32 {
+        let shown = tab == Tab::StackChart && self.stack.markers;
+        if shown { self.marker_lanes.len() as f32 * ROW.as_f32() } else { 0.0 }
+    }
+
     /// Scroll by `pixels` away from the outermost functions, as far as there
     /// is something to show.
     fn scroll(&mut self, tab: Tab, pixels: f32) {
-        let most = self.depths(tab) as f32 * ROW.as_f32() - self.bounds.size.height.as_f32();
+        let content = self.depths(tab) as f32 * ROW.as_f32() + self.above(tab);
+        let most = content - self.bounds.size.height.as_f32();
         let scrolled = self.scrolled(tab);
         *scrolled = (*scrolled + pixels).min(most).max(0.0);
     }
 
     fn show_depth(&mut self, tab: Tab, depth: usize) {
-        let (start, height) = (depth as f32 * ROW.as_f32(), self.bounds.size.height.as_f32());
+        let start = depth as f32 * ROW.as_f32() + self.above(tab);
+        let height = self.bounds.size.height.as_f32();
         let scrolled = self.scrolled(tab);
         *scrolled = scrolled.max(start + ROW.as_f32() - height).min(start);
     }
@@ -137,7 +163,7 @@ impl Graphs {
         } else {
             let scrolled =
                 if tab == Tab::FlameGraph { self.flame_scrolled } else { self.stack_scrolled };
-            self.bounds.top() - px(scrolled) + start
+            self.bounds.top() - px(scrolled) + start + px(self.above(tab))
         }
     }
 
@@ -155,7 +181,7 @@ impl Graphs {
     fn shown_depths(&self, tab: Tab) -> Range<usize> {
         let scrolled =
             if tab == Tab::FlameGraph { self.flame_scrolled } else { self.stack_scrolled };
-        let first = (scrolled / ROW.as_f32()) as usize;
+        let first = ((scrolled - self.above(tab)).max(0.0) / ROW.as_f32()) as usize;
         let count = (self.bounds.size.height / ROW) as usize + 2;
         first..(first + count).min(self.depths(tab))
     }
@@ -310,6 +336,11 @@ impl Viewer {
         if self.state.profile.threads.is_empty() || !self.state.profile.is_timed() {
             return;
         }
+        let of = (self.state.selection().clone(), self.chart_thread());
+        if self.graphs.stack.markers && self.graphs.marker_lanes_of.as_ref() != Some(&of) {
+            self.graphs.marker_lanes = markers::lanes_of_thread(&self.state, of.1).into();
+            self.graphs.marker_lanes_of = Some(of);
+        }
         let scale = self.graphs.scale;
         let width = (self.graphs.plot().size.width.as_f32() * scale).max(1.0) as usize;
         self.graphs.stack.set_width(width);
@@ -392,6 +423,10 @@ impl Viewer {
                 self.stale |= self.timeline.undo();
                 (!self.stale).then_some("This is all the time there is")
             }
+            Command::ChartMarkers if !flame => {
+                stack.markers = !stack.markers;
+                None
+            }
             _ => return false,
         };
         self.message = problem.map(str::to_owned);
@@ -414,6 +449,9 @@ impl Viewer {
         if self.tab == Tab::FlameGraph {
             let node = graphs.flame.at(depth, x / 2)?;
             return Some(Hovered { node, span: None });
+        }
+        if self.hovered_stack_marker().is_some() {
+            return None;
         }
         let (_, thread, range, _) = graphs.columns_key.as_ref()?;
         if *thread != self.chart_thread() {
@@ -479,6 +517,22 @@ impl Viewer {
             (share * width as f64).clamp(0.0, width as f64).round() as usize
         };
         let limits = column(limits.start)..column(limits.end);
+        self.graphs.marker_spots.clear();
+        if self.graphs.stack.markers {
+            let mut spots = Vec::new();
+            let lanes = self.graphs.marker_lanes.clone();
+            for (i, lane) in lanes.iter().enumerate() {
+                let top = bounds.top() - px(self.graphs.stack_scrolled) + ROW * i as f32;
+                if top + ROW >= bounds.top() && top < bounds.bottom() {
+                    let at = (bounds.left(), top);
+                    let profile = &self.state.profile;
+                    let marker = self.graphs.marker;
+                    place_lane(profile, lane, &range, (width, scale), marker, at, &mut spots);
+                }
+            }
+            self.graphs.marker_thin = merge_thin(&spots);
+            self.graphs.marker_spots = spots;
+        }
         for depth in depths {
             let chart = self.graphs.stack.chart();
             let columns = self.graphs.columns.entry(depth);
@@ -552,21 +606,67 @@ impl Viewer {
                             let profile = &viewer.state.profile;
                             let scale = viewer.graphs.scale;
                             let texts = paint_boxes(drawn, bounds, scale, profile, &theme, window);
-                            for text in texts {
-                                text.paint(window, cx);
-                            }
+                            let mut names = Vec::new();
                             if stack {
                                 for x in [plot.left() - px(1.0), plot.right()] {
                                     let side = area(x, bounds.top(), px(1.0), bounds.size.height);
                                     window.paint_quad(fill(side, theme.border));
                                 }
+                                names = viewer.paint_chart_markers(&theme, window);
                             }
+                            for text in texts {
+                                text.paint(window, cx);
+                            }
+                            window.with_content_mask(
+                                Some(ContentMask { bounds: plot }),
+                                |window| {
+                                    for name in names {
+                                        name.paint(window, cx);
+                                    }
+                                },
+                            );
                         });
                     },
                 )
                 .size_full(),
             )
             .into_any_element()
+    }
+
+    /// The marker that the mouse is on above the stack chart.
+    pub fn hovered_stack_marker(&self) -> Option<usize> {
+        let mouse = self.graphs.mouse.filter(|_| self.drag.is_none() && self.menu.is_none())?;
+        if self.tab != Tab::StackChart || !self.graphs.plot().contains(&mouse) {
+            return None;
+        }
+        let mut spots = self.graphs.marker_spots.iter().rev();
+        spots.find(|(spot, _)| spot.contains(&mouse)).map(|&(_, marker)| marker)
+    }
+
+    /// Draw the markers above the stack chart, and return their names to
+    /// write.
+    fn paint_chart_markers(&self, theme: &Theme, window: &mut Window) -> Vec<Text> {
+        let graphs = &self.graphs;
+        if !graphs.stack.markers || graphs.marker_lanes.is_empty() {
+            return Vec::new();
+        }
+        let plot = graphs.plot();
+        let bottom = graphs.bounds.top() - px(graphs.stack_scrolled) + px(graphs.above(self.tab));
+        let line = area(graphs.bounds.left(), bottom - px(1.0), graphs.bounds.size.width, px(1.0));
+        window.paint_quad(fill(line, theme.border));
+        let highlighted = [graphs.marker, self.hovered_stack_marker()];
+        let font = window.text_style().font();
+        window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
+            paint_spots(&graphs.marker_spots, &graphs.marker_thin, highlighted, theme, window);
+        });
+        let profile = &self.state.profile;
+        let names = names_of(profile, &graphs.marker_spots, &plot, true);
+        let names = names.into_iter().filter_map(|(marker, origin, width, text)| {
+            let text = fitted(&text, width, &font, window)?;
+            let color = colors(theme, highlighted.contains(&Some(marker))).2;
+            Some(Text { text, origin, color })
+        });
+        names.collect()
     }
 
     /// Select the box that is at `position`.
@@ -599,6 +699,13 @@ impl Viewer {
     pub fn click_graph_box(&mut self, position: Point<Pixels>, count: usize) {
         self.refresh();
         self.graphs.mouse = Some(position);
+        if let Some(marker) = self.hovered_stack_marker() {
+            self.graphs.marker = Some(marker);
+            if count == 2 {
+                self.use_marker_time(Command::ZoomIntoMarker, marker);
+            }
+            return;
+        }
         let Some(hovered) = self.hovered(position) else { return };
         self.select_box(&hovered, position);
         // What is selected can already be seen.

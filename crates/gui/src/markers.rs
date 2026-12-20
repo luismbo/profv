@@ -88,7 +88,7 @@ pub fn duration_text(profile: &Profile, marker: &model::Marker) -> String {
 }
 
 /// The colors of a marker: inside, its border and its text.
-fn colors(theme: &Theme, highlighted: bool) -> (Hsla, Hsla, Hsla) {
+pub fn colors(theme: &Theme, highlighted: bool) -> (Hsla, Hsla, Hsla) {
     let hsl = |h: f32, s: f32, l: f32| gpui::hsla(h / 360.0, s, l, 1.0);
     match (theme.dark, highlighted) {
         (true, true) => {
@@ -99,6 +99,110 @@ fn colors(theme: &Theme, highlighted: bool) -> (Hsla, Hsla, Hsla) {
         }
         (false, true) => (gpui::rgb(0x0060df).into(), gpui::rgb(0x003eaa).into(), gpui::white()),
         (false, false) => (gpui::rgb(0x8ac4ff).into(), gpui::rgb(0x2c77d1).into(), gpui::black()),
+    }
+}
+
+/// Where each marker is.
+pub type Spots = Vec<(Bounds<Pixels>, usize)>;
+
+/// Place the markers of `lane` in a row whose left side and top are `at`,
+/// with `columns` pixels of the screen, `scale` to each of the window, for
+/// `range`.
+pub fn place_lane(
+    profile: &Profile,
+    lane: &markers::Lane,
+    range: &Range<f64>,
+    (columns, scale): (usize, f32),
+    selected: Option<usize>,
+    at: (Pixels, Pixels),
+    spots: &mut Spots,
+) {
+    let (side, top) = at;
+    for (columns, marker) in markers::cells(profile, lane, range, columns, selected) {
+        let left = side + px(columns.start as f32 / scale);
+        let length = px(columns.len() as f32 / scale);
+        let times = markers::times(profile, &profile.markers[marker]);
+        let bounds = if times.start == times.end {
+            // A diamond half as wide as a row.
+            area(left - ROW / 4.0, top, ROW / 2.0, ROW)
+        } else {
+            area(left, top + px(1.0), length.max(px(1.0 / scale)), ROW - px(2.0))
+        };
+        spots.push((bounds, marker));
+    }
+}
+
+/// The names to write on markers wide enough, inside `plot`: the marker,
+/// where, how wide, and the text, which has the name too if `with_name`.
+pub fn names_of(
+    profile: &Profile,
+    spots: &[(Bounds<Pixels>, usize)],
+    plot: &Bounds<Pixels>,
+    with_name: bool,
+) -> Vec<(usize, Point<Pixels>, f32, String)> {
+    let mut names = Vec::new();
+    for &(spot, marker) in spots {
+        // Names stay in sight when their marker starts before the left.
+        let left = spot.left().max(plot.left()) + px(3.0);
+        let width = (spot.right().min(plot.right()) - left - px(3.0)).as_f32();
+        if spot.size.height == ROW - px(2.0) && width >= 12.0 {
+            let text = markers::text(&profile.markers[marker], with_name);
+            names.push((marker, point(left, spot.top() - px(1.0)), width, text));
+        }
+    }
+    names
+}
+
+/// Thin markers that touch, put together to draw at once.
+pub fn merge_thin(spots: &[(Bounds<Pixels>, usize)]) -> Vec<Bounds<Pixels>> {
+    let mut thin: Vec<Bounds<Pixels>> = Vec::new();
+    for (spot, _) in spots.iter().filter(|(spot, _)| is_thin(spot)) {
+        match thin.last_mut() {
+            Some(last) if last.top() == spot.top() && last.right() >= spot.left() => {
+                last.size.width = last.size.width.max(spot.right() - last.left());
+            }
+            _ => thin.push(*spot),
+        }
+    }
+    thin
+}
+
+/// Draw markers at `spots`, those in `thin` together, and those in
+/// `highlighted` apart.
+pub fn paint_spots(
+    spots: &[(Bounds<Pixels>, usize)],
+    thin: &[Bounds<Pixels>],
+    highlighted: [Option<usize>; 2],
+    theme: &Theme,
+    window: &mut Window,
+) {
+    let (plain, highlight) = (colors(theme, false), colors(theme, true));
+    for &run in thin {
+        window.paint_quad(fill(run, plain.1));
+    }
+    for &(spot, marker) in spots {
+        let highlighted = highlighted.contains(&Some(marker));
+        if is_thin(&spot) && !highlighted {
+            continue;
+        }
+        let (inside, border, _) = if highlighted { highlight } else { plain };
+        if spot.size.height == ROW {
+            let (x, y, h) = (spot.center().x, spot.top(), ROW.as_f32());
+            let corners = [
+                point(x - px(h / 4.0), y + px(h / 2.0)),
+                point(x, y + px(1.5)),
+                point(x + px(h / 4.0), y + px(h / 2.0)),
+                point(x, y + px(h - 1.5)),
+            ];
+            polygon(&corners, inside, window);
+            let mut closed = corners.to_vec();
+            closed.push(corners[0]);
+            line(&closed, 1.0, border, window);
+        } else if spot.size.width <= px(2.0) {
+            window.paint_quad(fill(spot, border));
+        } else {
+            window.paint_quad(fill(spot, inside).border_widths(px(1.0)).border_color(border));
+        }
     }
 }
 
@@ -194,6 +298,11 @@ impl Viewer {
             self.message = Some("There is no marker here".into());
             return;
         };
+        self.use_marker_time(command, marker);
+    }
+
+    /// Choose the time to show from that of `marker`.
+    pub fn use_marker_time(&mut self, command: Command, marker: usize) {
         let profile = &self.state.profile;
         let marker = markers::times(profile, &profile.markers[marker]);
         let shown = self.timeline.shown().unwrap_or(profile.range.clone());
@@ -397,37 +506,12 @@ impl Viewer {
             };
             titles.push((point(bounds.left() + px(5.0), top), lane.title.clone()));
             let first = spots.len();
-            for (columns, marker) in markers::cells(profile, lane, &range, width, selected) {
-                let left = bounds.left() + px(columns.start as f32 / scale);
-                let length = px(columns.len() as f32 / scale);
-                let times = markers::times(profile, &profile.markers[marker]);
-                let bounds = if times.start == times.end {
-                    // A diamond half as wide as a row.
-                    area(left - ROW / 4.0, top, ROW / 2.0, ROW)
-                } else {
-                    area(left, top + px(1.0), length.max(px(1.0 / scale)), ROW - px(2.0))
-                };
-                spots.push((bounds, marker));
-            }
-            for &(spot, marker) in &spots[first..] {
-                // Names stay in sight when their marker starts before the left.
-                let left = spot.left().max(plot.left()) + px(3.0);
-                let width = (spot.right().min(plot.right()) - left - px(3.0)).as_f32();
-                if spot.size.height == ROW - px(2.0) && width >= 12.0 {
-                    let text = markers::text(&profile.markers[marker], lane.title.is_empty());
-                    names.push((marker, point(left, top), width, text));
-                }
-            }
+            let at = (bounds.left(), top);
+            place_lane(profile, lane, &range, (width, scale), selected, at, &mut spots);
+            let with_name = lane.title.is_empty();
+            names.extend(names_of(profile, &spots[first..], &plot, with_name));
         }
-        let mut thin: Vec<Bounds<Pixels>> = Vec::new();
-        for (spot, _) in spots.iter().filter(|(spot, _)| is_thin(spot)) {
-            match thin.last_mut() {
-                Some(last) if last.top() == spot.top() && last.right() >= spot.left() => {
-                    last.size.width = last.size.width.max(spot.right() - last.left());
-                }
-                _ => thin.push(*spot),
-            }
-        }
+        let thin = merge_thin(&spots);
         self.marker_views.spots = spots;
         let names = names.into_iter().filter_map(|(marker, origin, width, text)| {
             Some((marker, origin, fitted(&text, width, &font, window)?))
@@ -468,36 +552,9 @@ impl Viewer {
                 }
             }
         }
-        let (plain, highlight) = (colors(theme, false), colors(theme, true));
         window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
-            for &run in views.laid.iter().flat_map(|laid| &laid.thin) {
-                window.paint_quad(fill(run, plain.1));
-            }
-            for &(spot, marker) in &views.spots {
-                let highlighted = Some(marker) == selected || Some(marker) == hovered;
-                if is_thin(&spot) && !highlighted {
-                    continue;
-                }
-                let (inside, border, _) = if highlighted { highlight } else { plain };
-                if spot.size.height == ROW {
-                    let (x, y, h) = (spot.center().x, spot.top(), ROW.as_f32());
-                    let corners = [
-                        point(x - px(h / 4.0), y + px(h / 2.0)),
-                        point(x, y + px(1.5)),
-                        point(x + px(h / 4.0), y + px(h / 2.0)),
-                        point(x, y + px(h - 1.5)),
-                    ];
-                    polygon(&corners, inside, window);
-                    let mut closed = corners.to_vec();
-                    closed.push(corners[0]);
-                    line(&closed, 1.0, border, window);
-                } else if spot.size.width <= px(2.0) {
-                    window.paint_quad(fill(spot, border));
-                } else {
-                    window
-                        .paint_quad(fill(spot, inside).border_widths(px(1.0)).border_color(border));
-                }
-            }
+            let thin = views.laid.as_ref().map_or(&[][..], |laid| &laid.thin);
+            paint_spots(&views.spots, thin, [selected, hovered], theme, window);
         });
         let side = area(plot.left() - px(1.0), bounds.top(), px(1.0), bounds.size.height);
         window.paint_quad(fill(side, theme.border));
@@ -718,11 +775,19 @@ const NAME: f32 = 150.0;
 impl Viewer {
     /// The tooltip's parts for the marker that the mouse is on: how long it
     /// took, its name, and details with their labels.
-    pub fn marker_tooltip(&self) -> Option<(String, String, Details)> {
-        if self.tab != Tab::MarkerChart {
-            return None;
-        }
-        let marker = self.hovered_marker()?;
+    pub fn marker_tooltip(&self) -> Option<(Point<Pixels>, String, String, Details)> {
+        let (mouse, marker) = match self.tab {
+            Tab::MarkerChart => (self.marker_views.mouse?, self.hovered_marker()?),
+            Tab::StackChart => (self.graphs.mouse?, self.hovered_stack_marker()?),
+            _ => return None,
+        };
+        let (amount, name, details) = self.marker_details(marker);
+        Some((mouse, amount, name, details))
+    }
+
+    /// What there is to say about `marker`: how long it took, its name, and
+    /// details with their labels.
+    pub fn marker_details(&self, marker: usize) -> (String, String, Details) {
         let profile = &self.state.profile;
         let m = &profile.markers[marker];
         let duration = duration_text(profile, m);
@@ -736,6 +801,6 @@ impl Viewer {
         details.push(("Start".into(), brief_length(m.start - profile.range.start)));
         details.push(("Thread".into(), thread));
         details.push(("Kind".into(), kind_name(m.kind).into()));
-        Some((amount, m.name.clone(), details))
+        (amount, m.name.clone(), details)
     }
 }

@@ -24,7 +24,7 @@ pub struct Details {
 
 /// The tabs that have a sidebar.
 pub fn has_sidebar(tab: Tab) -> bool {
-    matches!(tab, Tab::CallTree | Tab::FunctionList | Tab::FlameGraph)
+    matches!(tab, Tab::CallTree | Tab::FunctionList | Tab::FlameGraph | Tab::MarkerTable)
 }
 
 impl Viewer {
@@ -86,6 +86,10 @@ impl Viewer {
                     window.focus(&this.focus, cx);
                 }),
             );
+        if self.tab == Tab::MarkerTable {
+            self.update_markers(cx);
+            return Some(panel.child(self.render_marker_sidebar(&theme)).into_any_element());
+        }
         let Some(details) = self.sidebar_details() else {
             let what = if self.tab == Tab::FunctionList { "function" } else { "node" };
             let text = format!("Select a {what} to display some information about it.");
@@ -188,5 +192,40 @@ impl Viewer {
                     .children(breakdown(&details.own_categories, details.own))
             });
         Some(panel.child(content).into_any_element())
+    }
+}
+
+impl Viewer {
+    /// The details of the marker selected in the table.
+    fn render_marker_sidebar(&self, theme: &Theme) -> Div {
+        let Some(marker) = self.markers.selected() else {
+            return div()
+                .m(px(16.0))
+                .child("Select a marker to display some information about it.");
+        };
+        let (amount, name, details) = self.marker_details(marker);
+        let line = |label: String, value: String| {
+            div()
+                .flex()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(70.0))
+                        .text_right()
+                        .text_color(theme.dim_text)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        div()
+            .m(px(16.0))
+            .ml(px(11.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().mb(px(10.0)).text_size(px(13.0)).child(name))
+            .child(line("Duration:".into(), amount))
+            .children(details.into_iter().map(|(label, value)| line(format!("{label}:"), value)))
     }
 }
