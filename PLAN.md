@@ -145,12 +145,18 @@ pinned, and code that uses it stays in the `gui` crate.
    Begun on 2026-12-20: `PROG gui FILE` opens a window with the timeline and
    the call tree. It has the range selection and zoom, breadcrumbs, filter,
    inversion, the menu of transforms, the keys of the TUI, and light and dark
-   colors as the desktop has. Still to do: the flame graph, stack chart,
-   markers, function list, sidebar, tooltips, and hiding tracks.
+   colors as the desktop has. It also has the flame graph and the stack chart,
+   with tooltips and the same selection as the tree. Boxes of the flame graph
+   can be zoomed into, as in the TUI, which the Firefox Profiler can't do. The
+   stack chart shows one thread, zooms with Control or Shift and the wheel, and
+   moves by dragging. Still to do: markers, function list, sidebar, tooltips of
+   the timeline, and hiding tracks.
    `gui-bench FILE` replaces the prototype: it uses the window and times it. In
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph
-   of the thread again. The window takes 450 to 550 ms to show, and uses no CPU
+   of the thread again. Hovering the flame graph or the stack chart takes 17
+   ms, zooming the stack chart 21 ms, and selecting time with the flame graph
+   shown 27 ms. The window takes 450 to 550 ms to show, and uses no CPU
    when idle. Pauses of 200 ms every 30 frames or so remain, even with 535
    samples. Tests use the window without a screen, and can draw pictures of it.
 5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,

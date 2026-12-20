@@ -13,9 +13,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 pub const RULER: f32 = 20.0;
-const LABELS: f32 = 150.0;
+pub const LABELS: f32 = 150.0;
 /// To the right of the tracks, for their scroll bar.
-const MARGIN: f32 = 15.0;
+pub const MARGIN: f32 = 15.0;
 const INDENT: f32 = 15.0;
 const TRACK: f32 = 44.0;
 const MARKERS: f32 = 26.0;
@@ -369,6 +369,40 @@ impl Timeline {
         let zoomed = selection.is_some();
         self.zooms.extend(selection);
         zoomed
+    }
+
+    /// Show only the time in `span`, as far as the tracks show it, and return
+    /// whether that is less than they did.
+    pub fn zoom_into(&mut self, full: &Range<f64>, span: &Range<f64>) -> bool {
+        let before = self.selection.clone();
+        self.select(full, span.start, span.end);
+        if self.selection.is_none() || self.selection == Some(self.range(full)) {
+            self.selection = before;
+            return false;
+        }
+        self.zoom()
+    }
+
+    /// Undo the selection, or else the last zoom, and return whether there was
+    /// one.
+    pub fn undo(&mut self) -> bool {
+        self.selection.take().or_else(|| self.zooms.pop()).is_some()
+    }
+
+    /// Make the time selected, or all there is, `factor` times as long, with
+    /// what is at the share `center` of it staying there.
+    pub fn scale_selection(&mut self, full: &Range<f64>, center: f64, factor: f64) {
+        let range = self.range(full);
+        let all = range.end - range.start;
+        let shown = self.selection.clone().unwrap_or(range.clone());
+        let before = shown.end - shown.start;
+        let length = (before * factor).clamp(SHORTEST.min(all), all);
+        let start = shown.start + (before - length) * center;
+        let start = start.clamp(range.start, (range.end - length).max(range.start));
+        self.selection = None;
+        if length < all {
+            self.select(full, start, start + length);
+        }
     }
 
     pub fn max_scroll(&self) -> f32 {

@@ -23,7 +23,7 @@ const ICON: f32 = 20.0;
 pub const NAMES: f32 = PERCENT + TOTAL + OWN + ICON + 3.0;
 
 /// `percent` with two digits, if they matter.
-fn percent_text(percent: f64) -> String {
+pub fn percent_text(percent: f64) -> String {
     match percent {
         p if p >= 9.95 => format!("{p:.0}%"),
         p if p >= 0.095 => format!("{p:.1}%"),
@@ -87,24 +87,7 @@ impl Viewer {
         let rows = self.tree.rows.len();
         let list = self.list.clone();
         let body = if rows == 0 {
-            let reason = if self.state.filter().is_some() {
-                "No samples have a function that matches the filter"
-            } else if !self.state.transforms().is_empty() {
-                "The transforms left no samples"
-            } else if self.timeline.shown().is_some() {
-                "There are no samples in this time"
-            } else {
-                "This thread has no samples"
-            };
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .pt(px(40.0))
-                .child(div().text_size(px(15.0)).pb(px(6.0)).child("The call tree is empty"))
-                .child(div().text_color(theme.dim_text).child(reason))
-                .into_any_element()
+            self.render_empty("The call tree is empty", &theme)
         } else {
             div()
                 .flex_1()
@@ -139,6 +122,37 @@ impl Viewer {
                 .into_any_element()
         };
         div().flex_1().min_h_0().w_full().flex().flex_col().child(header).child(body)
+    }
+
+    /// Say that a view is empty, and why.
+    pub fn render_empty(&self, title: &str, theme: &Theme) -> AnyElement {
+        let reason = if self.state.filter().is_some() {
+            "No samples have a function that matches the filter"
+        } else if !self.state.transforms().is_empty() {
+            "The transforms left no samples"
+        } else if self.timeline.shown().is_some() {
+            "There are no samples in this time"
+        } else {
+            "This thread has no samples"
+        };
+        self.render_empty_because(title, reason, theme)
+    }
+
+    pub fn render_empty_because(
+        &self,
+        title: &str,
+        reason: &'static str,
+        theme: &Theme,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(40.0))
+            .child(div().text_size(px(15.0)).pb(px(6.0)).child(title.to_owned()))
+            .child(div().text_color(theme.dim_text).child(reason))
+            .into_any_element()
     }
 
     fn render_row(

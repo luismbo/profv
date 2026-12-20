@@ -168,6 +168,23 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// The colors of a box and of its text.
+    pub fn box_colors(&self, category: Category, highlighted: bool) -> (Hsla, Hsla) {
+        let color = self.category(category, true);
+        if highlighted {
+            let white = matches!(category, Category::Purple | Category::Orange);
+            return (color, if white { gpui::white() } else { self.text });
+        }
+        let alpha = match (category, self.dark) {
+            (Category::Yellow, true) => 0x85,
+            (Category::Yellow, false) | (Category::Purple, true) => 0x70,
+            _ => 0x60,
+        };
+        (Hsla { a: alpha as f32 / 255.0, ..color }, self.text)
+    }
+}
+
 /// The colors that tell kinds of functions apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -182,6 +199,16 @@ impl Category {
     /// In the order that graphs pile them, from the bottom.
     pub const ALL: [Category; 5] =
         [Category::Grey, Category::Yellow, Category::Purple, Category::Orange, Category::Blue];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Grey => "Unknown",
+            Category::Yellow => "Code",
+            Category::Purple => "Foreign code",
+            Category::Orange => "GC",
+            Category::Blue => "Assembly",
+        }
+    }
 
     pub fn of(kind: Kind) -> Self {
         match kind {

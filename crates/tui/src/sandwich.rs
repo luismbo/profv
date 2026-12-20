@@ -1,8 +1,8 @@
 //! The callers of a function as a flame graph above it, and its callees as
 //! another below, with all of its calls merged.
 
-use crate::flame::{Cell, FlameGraph, Graph};
 use model::cursor::Cursor;
+use model::flame::{Cell, FlameGraph, Graph};
 use model::state::State;
 use model::stats::{self, Merged};
 use model::{FuncId, NodeId};

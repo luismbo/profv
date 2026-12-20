@@ -4,7 +4,8 @@
 
 use gpui::{
     App, Entity, InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Window, WindowOptions, point, prelude::*, px,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Window, WindowOptions, point,
+    prelude::*, px,
 };
 use gui::viewer::Viewer;
 use model::state::{Selection, State};
@@ -20,9 +21,38 @@ enum Step {
     SelectTime,
     /// To tell apart the samples of other functions.
     MoveInTree,
+    /// With tooltips.
+    HoverFlameGraph,
+    SelectTimeInFlameGraph,
+    HoverStackChart,
+    /// With the wheel.
+    ZoomStackChart,
 }
 
-const STEPS: [Step; 3] = [Step::Hover, Step::SelectTime, Step::MoveInTree];
+const STEPS: [Step; 7] = [
+    Step::Hover,
+    Step::SelectTime,
+    Step::MoveInTree,
+    Step::HoverFlameGraph,
+    Step::SelectTimeInFlameGraph,
+    Step::HoverStackChart,
+    Step::ZoomStackChart,
+];
+
+impl Step {
+    fn selects_time(self) -> bool {
+        matches!(self, Step::SelectTime | Step::SelectTimeInFlameGraph)
+    }
+
+    /// The key that shows what it needs, if that changes.
+    fn key(self) -> Option<&'static str> {
+        match self {
+            Step::HoverFlameGraph => Some("2"),
+            Step::HoverStackChart => Some("4"),
+            _ => None,
+        }
+    }
+}
 
 struct Bench {
     viewer: Entity<Viewer>,
@@ -61,7 +91,13 @@ impl Bench {
         let at = position(self.viewer.read(cx), 0.5 - 0.45 * (phase * 2.0).cos());
         let modifiers = Modifiers::default();
         let button = MouseButton::Left;
-        if self.frame == 0 && matches!(step, Step::SelectTime) {
+        if self.frame == 0
+            && let Some(key) = step.key()
+        {
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        }
+        if self.frame == 0 && step.selects_time() {
             let down = MouseDownEvent {
                 position: at,
                 button,
@@ -73,10 +109,27 @@ impl Bench {
         }
         let started = Instant::now();
         match step {
-            Step::Hover | Step::SelectTime => {
-                let pressed_button = matches!(step, Step::SelectTime).then_some(button);
+            Step::Hover | Step::SelectTime | Step::SelectTimeInFlameGraph => {
+                let pressed_button = step.selects_time().then_some(button);
                 let moved = MouseMoveEvent { position: at, pressed_button, modifiers };
                 window.dispatch_event(moved.to_platform_input(), cx);
+            }
+            Step::HoverFlameGraph | Step::HoverStackChart => {
+                let height = window.viewport_size().height;
+                let y = height * (0.9 - 0.3 * (phase * 5.0).sin().abs() as f32);
+                let position = point(at.x, y);
+                let moved = MouseMoveEvent { position, pressed_button: None, modifiers };
+                window.dispatch_event(moved.to_platform_input(), cx);
+            }
+            Step::ZoomStackChart => {
+                let by = if self.frame < FRAMES / 2 { 20.0 } else { -20.0 };
+                let wheel = ScrollEvent {
+                    position: point(at.x, window.viewport_size().height * 0.8),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(by))),
+                    modifiers: Modifiers { control: true, ..modifiers },
+                    ..ScrollEvent::default()
+                };
+                window.dispatch_event(wheel.to_platform_input(), cx);
             }
             Step::MoveInTree => {
                 let key = if self.frame < FRAMES / 2 { "right" } else { "up" };
@@ -86,7 +139,7 @@ impl Bench {
         self.events.push(started.elapsed());
         self.frame += 1;
         if self.frame == FRAMES {
-            if matches!(step, Step::SelectTime) {
+            if step.selects_time() {
                 let up = MouseUpEvent { position: at, button, modifiers, click_count: 1 };
                 window.dispatch_event(up.to_platform_input(), cx);
             }

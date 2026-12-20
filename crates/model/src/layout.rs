@@ -158,6 +158,38 @@ impl Chart {
         result
     }
 
+    /// The boxes of a row that are in the middle of each of `width` columns of
+    /// `range`, as their columns and index. The narrow ones are thus a sample
+    /// of them all.
+    pub fn columns(
+        &self,
+        row: usize,
+        range: &Range<f64>,
+        width: usize,
+    ) -> Vec<(Range<usize>, usize)> {
+        let Some(spans) = self.rows.get(row) else { return Vec::new() };
+        let size = (range.end - range.start) / width as f64;
+        let mut columns: Vec<(Range<usize>, usize)> = Vec::new();
+        let mut i = spans.partition_point(|s| s.end <= range.start);
+        let mut column = 0;
+        while column < width {
+            let middle = range.start + (column as f64 + 0.5) * size;
+            i = skip(spans, i, middle);
+            let Some(span) = spans.get(i) else { break };
+            if span.start > middle {
+                // Nothing is here, nor until it starts.
+                let next = ((span.start - range.start) / size - 0.5).ceil();
+                column = (next as usize).max(column + 1);
+                continue;
+            }
+            let end = ((span.end - range.start) / size - 0.5).ceil() as usize;
+            let end = end.clamp(column + 1, width);
+            columns.push((column..end, i));
+            column = end;
+        }
+        columns
+    }
+
     /// The box at `position` in a row.
     pub fn at(&self, row: usize, position: f64) -> Option<&Span> {
         let spans = self.rows.get(row)?;

@@ -1,0 +1,621 @@
+//! The flame graph and the stack chart: their boxes, and what keys and the
+//! mouse do to them.
+
+use crate::paint::area;
+use crate::theme::{Category, ROW, Theme};
+use crate::timeline::{LABELS, MARGIN};
+use crate::viewer::{Drag, Tab, Viewer, scroll_delta};
+use gpui::{
+    AnyElement, App, Bounds, ContentMask, Context, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas,
+    div, fill, point, prelude::*, px,
+};
+use model::commands::Command;
+use model::flame::FlameGraph;
+use model::stack::StackChart;
+use model::{FuncId, NodeId};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+const TEXT: Pixels = px(10.0);
+/// The narrowest text worth drawing.
+const LEAST_TEXT: f32 = 12.0;
+
+/// What the columns of the stack chart depend on: the version of the view, the
+/// thread, the time and how many columns there are.
+type ColumnsKey = (u64, usize, Range<f64>, usize);
+
+/// The columns of each box shown, and its index in the row.
+type Columns = Vec<(Range<usize>, usize)>;
+
+pub struct Graphs {
+    pub flame: FlameGraph,
+    pub stack: StackChart,
+    /// How many pixels there are between the outermost functions and what is
+    /// shown, in each graph.
+    flame_scrolled: f32,
+    stack_scrolled: f32,
+    pub bounds: Bounds<Pixels>,
+    /// Pixels of the screen in each of the window.
+    scale: f32,
+    pub mouse: Option<Point<Pixels>>,
+    /// Whether to scroll to the selected box.
+    pub reveal: bool,
+    /// By depth, what each column shows.
+    columns: HashMap<usize, Rc<Columns>>,
+    columns_key: Option<ColumnsKey>,
+}
+
+/// A box to draw, or several that are a pixel wide and look like one.
+struct Drawn {
+    bounds: Bounds<Pixels>,
+    depth: usize,
+    /// Pixels of the screen from the left side.
+    columns: Range<usize>,
+    func: FuncId,
+    category: Category,
+    highlighted: bool,
+}
+
+/// What the mouse is on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hovered {
+    pub node: NodeId,
+    /// When this call was, in the stack chart.
+    pub span: Option<Range<f64>>,
+}
+
+impl Graphs {
+    pub fn new() -> Self {
+        let mut flame = FlameGraph::new();
+        flame.flipped = true;
+        Graphs {
+            flame,
+            stack: StackChart::new(),
+            flame_scrolled: 0.0,
+            stack_scrolled: 0.0,
+            bounds: Bounds::default(),
+            scale: 1.0,
+            mouse: None,
+            reveal: true,
+            columns: HashMap::new(),
+            columns_key: None,
+        }
+    }
+
+    /// Where time goes in the stack chart, below the tracks.
+    fn plot(&self) -> Bounds<Pixels> {
+        let b = self.bounds;
+        let width = (b.size.width - px(LABELS + MARGIN)).max(px(1.0));
+        area(b.left() + px(LABELS), b.top(), width, b.size.height)
+    }
+
+    /// The time from side to side when the plot shows `shown`.
+    fn range(&self, shown: &Range<f64>) -> Range<f64> {
+        let pixel = (shown.end - shown.start) / self.plot().size.width.as_f32() as f64;
+        shown.start - LABELS as f64 * pixel..shown.end + MARGIN as f64 * pixel
+    }
+
+    /// How many pixels of the screen are from side to side.
+    fn width(&self) -> usize {
+        (self.bounds.size.width.as_f32() * self.scale).round().max(1.0) as usize
+    }
+
+    fn scrolled(&mut self, tab: Tab) -> &mut f32 {
+        if tab == Tab::FlameGraph { &mut self.flame_scrolled } else { &mut self.stack_scrolled }
+    }
+
+    fn depths(&self, tab: Tab) -> usize {
+        if tab == Tab::FlameGraph { self.flame.rows.len() } else { self.stack.depths() }
+    }
+
+    /// Whether the outermost functions are at the bottom.
+    fn upwards(&self, tab: Tab) -> bool {
+        tab == Tab::FlameGraph && self.flame.flipped
+    }
+
+    /// Scroll by `pixels` away from the outermost functions, as far as there
+    /// is something to show.
+    fn scroll(&mut self, tab: Tab, pixels: f32) {
+        let most = self.depths(tab) as f32 * ROW.as_f32() - self.bounds.size.height.as_f32();
+        let scrolled = self.scrolled(tab);
+        *scrolled = (*scrolled + pixels).min(most).max(0.0);
+    }
+
+    fn show_depth(&mut self, tab: Tab, depth: usize) {
+        let (start, height) = (depth as f32 * ROW.as_f32(), self.bounds.size.height.as_f32());
+        let scrolled = self.scrolled(tab);
+        *scrolled = scrolled.max(start + ROW.as_f32() - height).min(start);
+    }
+
+    /// The top of the row at `depth`.
+    fn top(&self, tab: Tab, depth: usize) -> Pixels {
+        let start = ROW * depth as f32;
+        if self.upwards(tab) {
+            self.bounds.bottom() + px(self.flame_scrolled) - start - ROW
+        } else {
+            let scrolled =
+                if tab == Tab::FlameGraph { self.flame_scrolled } else { self.stack_scrolled };
+            self.bounds.top() - px(scrolled) + start
+        }
+    }
+
+    fn depth_at(&self, tab: Tab, y: Pixels) -> Option<usize> {
+        let from_first = y - self.top(tab, 0);
+        let depth = if self.upwards(tab) {
+            ((ROW - from_first) / ROW).ceil() - 1.0
+        } else {
+            (from_first / ROW).floor()
+        };
+        (depth >= 0.0).then_some(depth as usize)
+    }
+
+    /// The depths on the screen.
+    fn shown_depths(&self, tab: Tab) -> Range<usize> {
+        let scrolled =
+            if tab == Tab::FlameGraph { self.flame_scrolled } else { self.stack_scrolled };
+        let first = (scrolled / ROW.as_f32()) as usize;
+        let count = (self.bounds.size.height / ROW) as usize + 2;
+        first..(first + count).min(self.depths(tab))
+    }
+}
+
+/// Shorten `text` to `width`, if some of it fits.
+fn fitted(text: &str, width: f32, font: &gpui::Font, window: &Window) -> Option<SharedString> {
+    if width < LEAST_TEXT {
+        return None;
+    }
+    let mut wrapper = window.text_system().line_wrapper(font.clone(), TEXT);
+    // No letter is so thin that more of them fit.
+    let most = text.char_indices().nth(width as usize).map_or(text.len(), |(i, _)| i);
+    let text = SharedString::from(text[..most].to_owned());
+    let end = gpui::TruncateFrom::End;
+    let (text, _) = wrapper.truncate_line(text, px(width), "…", &[], end);
+    (text.as_ref() != "…").then_some(text)
+}
+
+impl Viewer {
+    /// The time that the views show.
+    fn shown_time(&self) -> Range<f64> {
+        self.timeline.shown().unwrap_or_else(|| self.state.profile.range.clone())
+    }
+
+    /// The thread of the stack chart: the first selected that did something.
+    pub fn chart_thread(&self) -> usize {
+        let threads = &self.state.selection().threads;
+        let busy = |&&thread: &&usize| self.state.profile.threads[thread].total() > 0.0;
+        threads.iter().find(busy).or(threads.first()).copied().unwrap_or(0)
+    }
+
+    /// Know which call node is selected in graphs: the one in the tree, or if
+    /// it is inverted, one that it stands for.
+    pub fn update_path(&mut self) {
+        let selected = self.tree.selected_path();
+        if !self.tree.is_inverted() {
+            self.path = selected;
+        } else if !(self.path.len() >= selected.len()
+            && self.path.iter().rev().zip(&selected).all(|(a, b)| a == b))
+        {
+            let func = selected.first().copied();
+            let node = func.and_then(|func| self.state.main_node(func));
+            self.path = node.map_or(Vec::new(), |node| self.state.view.nodes.items(node));
+        }
+    }
+
+    pub fn graph_node(&self) -> Option<NodeId> {
+        self.state.nearest_node(&self.path)
+    }
+
+    /// Select `node`, of the graphs, in all views.
+    pub fn select_node(&mut self, node: NodeId) {
+        self.path = self.state.view.nodes.items(node);
+        let mut path: Vec<FuncId> = self.path.clone();
+        if self.tree.is_inverted() {
+            path.reverse();
+        }
+        self.tree.select_path(&self.state, &path);
+        self.changed_selection();
+    }
+
+    fn update_stack(&mut self) {
+        if self.state.profile.threads.is_empty() || !self.state.profile.is_timed() {
+            return;
+        }
+        let scale = self.graphs.scale;
+        let width = (self.graphs.plot().size.width.as_f32() * scale).max(1.0) as usize;
+        self.graphs.stack.set_width(width);
+        self.graphs.stack.update(&self.state, self.chart_thread(), self.shown_time());
+    }
+
+    /// Select in the graph shown what is selected in other views.
+    fn follow_selection(&mut self) {
+        let node = self.graph_node();
+        if self.tab == Tab::FlameGraph {
+            if self.graphs.flame.selected != node {
+                self.graphs.flame.select(&self.state, node);
+            }
+            self.graphs.flame.update(&self.state);
+        } else {
+            self.update_stack();
+            if let Some(node) = node.filter(|&node| self.graphs.stack.node() != Some(node)) {
+                self.graphs.stack.select(&self.state, node);
+            }
+        }
+    }
+
+    /// Do `command` in the graph shown, and return whether it is one for it.
+    pub fn run_in_graph(&mut self, command: Command) -> bool {
+        self.follow_selection();
+        let flame = self.tab == Tab::FlameGraph;
+        let page = ((self.graphs.bounds.size.height / ROW) as usize).max(2) - 1;
+        let (steps, down) = match command {
+            Command::Down => (1, true),
+            Command::Up => (1, false),
+            Command::PageDown => (page, true),
+            Command::PageUp => (page, false),
+            Command::Last => (usize::MAX, true),
+            Command::First => (usize::MAX, false),
+            _ => (0, true),
+        };
+        let Graphs { flame: graph, stack, .. } = &mut self.graphs;
+        let problem = match command {
+            _ if steps > 0 && flame => {
+                let deeper = down != graph.flipped;
+                for _ in 0..steps {
+                    if !graph.go_deeper(&self.state, deeper) {
+                        break;
+                    }
+                }
+                None
+            }
+            _ if steps > 0 => {
+                let steps = steps.min(stack.depths()) as isize;
+                stack.go_deeper(if down { steps } else { -steps });
+                None
+            }
+            Command::NextBox | Command::PreviousBox => {
+                let forward = command == Command::NextBox;
+                if flame {
+                    graph.go_aside(&self.state, forward);
+                } else {
+                    stack.go_aside(forward);
+                }
+                None
+            }
+            Command::ZoomIn => (!graph.zoom_in()).then_some("This already takes all the width"),
+            Command::ZoomOut => (!graph.zoom_out(&self.state)).then_some("This is the whole graph"),
+            Command::ResetZoom => (!graph.reset_zoom()).then_some("This is the whole graph"),
+            Command::ZoomBack => (!graph.go_back(false)).then_some("There is no earlier zoom"),
+            Command::ZoomForward => (!graph.go_back(true)).then_some("There is no later zoom"),
+            Command::Flip => {
+                graph.flipped = !graph.flipped;
+                None
+            }
+            Command::ZoomIntoBox => match stack.span() {
+                Some(span) => {
+                    let zoomed = self.timeline.zoom_into(&self.state.profile.range, &span);
+                    self.stale |= zoomed;
+                    (!zoomed).then_some("This takes all the time shown")
+                }
+                None => Some("There is no call here"),
+            },
+            Command::UndoTime => {
+                self.stale |= self.timeline.undo();
+                (!self.stale).then_some("This is all the time there is")
+            }
+            _ => return false,
+        };
+        self.message = problem.map(str::to_owned);
+        let selected = if flame { self.graphs.flame.selected } else { self.graphs.stack.node() };
+        if let Some(node) = selected.filter(|&node| self.graph_node() != Some(node)) {
+            self.select_node(node);
+        }
+        self.graphs.reveal = true;
+        true
+    }
+
+    /// What is at `position` of the graph shown.
+    pub fn hovered(&self, position: Point<Pixels>) -> Option<Hovered> {
+        let graphs = &self.graphs;
+        if !graphs.bounds.contains(&position) {
+            return None;
+        }
+        let depth = graphs.depth_at(self.tab, position.y)?;
+        let x = ((position.x - graphs.bounds.left()).as_f32() * graphs.scale) as usize;
+        if self.tab == Tab::FlameGraph {
+            let node = graphs.flame.at(depth, x / 2)?;
+            return Some(Hovered { node, span: None });
+        }
+        let (_, thread, range, _) = graphs.columns_key.as_ref()?;
+        if *thread != self.chart_thread() {
+            return None;
+        }
+        let pixel = (range.end - range.start) / graphs.width() as f64;
+        let time = range.start + (x as f64 + 0.5) * pixel;
+        let limits = self.timeline.range(&self.state.profile.range);
+        let span = limits.contains(&time).then(|| graphs.stack.chart().at(depth, time))??;
+        Some(Hovered { node: span.node, span: Some(span.start..span.end) })
+    }
+
+    /// Find what to draw at `bounds`.
+    fn layout_graph(&mut self, bounds: Bounds<Pixels>, scale: f32) -> Vec<Drawn> {
+        self.graphs.bounds = bounds;
+        self.graphs.scale = scale;
+        let tab = self.tab;
+        if tab == Tab::FlameGraph {
+            // Its columns are as narrow as a box can be: one pixel, and one to
+            // tell it from the next.
+            self.graphs.flame.set_width((self.graphs.width() / 2).max(1));
+            self.follow_selection();
+        } else {
+            self.update_stack();
+        }
+        if std::mem::take(&mut self.graphs.reveal) && !self.path.is_empty() {
+            self.graphs.show_depth(tab, self.path.len() - 1);
+        }
+        self.graphs.scroll(tab, 0.0);
+
+        let selected = self.graph_node();
+        let depths = self.graphs.shown_depths(tab);
+        let mouse = self.graphs.mouse.filter(|_| self.drag.is_none() && self.menu.is_none());
+        let mouse = mouse.filter(|mouse| bounds.contains(mouse)).and_then(|mouse| {
+            let column = ((mouse.x - bounds.left()).as_f32() * scale) as usize;
+            Some((self.graphs.depth_at(tab, mouse.y)?, column))
+        });
+        let (profile, view) = (&self.state.profile, &self.state.view);
+        let mut drawn: Vec<Drawn> = Vec::new();
+        let mut draw = |graphs: &Graphs, depth: usize, columns: Range<usize>, node: NodeId| {
+            let func = view.func(node);
+            let category = Category::of(profile.funcs[func as usize].kind);
+            let hovered =
+                mouse.is_some_and(|(row, column)| row == depth && columns.contains(&column));
+            let highlighted = hovered || Some(node) == selected;
+            // There is no space between boxes of a pixel, so those that look
+            // the same are one to draw. There can be very many.
+            if columns.len() == 1
+                && !highlighted
+                && let Some(last) = drawn.last_mut()
+                && (last.depth, last.columns.end) == (depth, columns.start)
+                && (last.category, last.highlighted) == (category, false)
+                && last.bounds.size.width == px(last.columns.len() as f32 / scale)
+            {
+                last.columns.end = columns.end;
+                last.bounds.size.width = px(last.columns.len() as f32 / scale);
+                return;
+            }
+            let least = if columns.len() > 1 { columns.len() - 1 } else { 1 };
+            let top = graphs.top(tab, depth);
+            // Rows start at pixels of the screen too.
+            let top = px((top.as_f32() * scale).round() / scale);
+            let left = bounds.left() + px(columns.start as f32 / scale);
+            let size = (px(least as f32 / scale), ROW - px(1.0 / scale));
+            let bounds = area(left, top, size.0, size.1);
+            drawn.push(Drawn { bounds, depth, columns, func, category, highlighted });
+        };
+        if tab == Tab::FlameGraph {
+            for depth in depths {
+                for cell in &self.graphs.flame.rows[depth] {
+                    draw(&self.graphs, depth, cell.start * 2..cell.end * 2, cell.node);
+                }
+            }
+            return drawn;
+        }
+        let range = self.graphs.range(&self.shown_time());
+        let width = self.graphs.width();
+        let key = (self.state.version(), self.chart_thread(), range.clone(), width);
+        if self.graphs.columns_key.as_ref() != Some(&key) {
+            self.graphs.columns.clear();
+            self.graphs.columns_key = Some(key);
+        }
+        // There is nothing outside of the time zoomed into.
+        let limits = self.timeline.range(&self.state.profile.range);
+        let column = |time: f64| {
+            let share = (time - range.start) / (range.end - range.start);
+            (share * width as f64).clamp(0.0, width as f64).round() as usize
+        };
+        let limits = column(limits.start)..column(limits.end);
+        for depth in depths {
+            let chart = self.graphs.stack.chart();
+            let columns = self.graphs.columns.entry(depth);
+            let columns = columns.or_insert_with(|| chart.columns(depth, &range, width).into());
+            for (columns, index) in columns.clone().iter() {
+                let columns = columns.start.max(limits.start)..columns.end.min(limits.end);
+                if !columns.is_empty() {
+                    let node = self.graphs.stack.chart().rows[depth][*index].node;
+                    draw(&self.graphs, depth, columns, node);
+                }
+            }
+        }
+        drawn
+    }
+
+    fn paint_graph(&self, drawn: Vec<Drawn>, theme: &Theme, window: &mut Window) -> Vec<Text> {
+        let font = window.text_style().font();
+        let mut texts = Vec::new();
+        for Drawn { bounds, columns, func, category, highlighted, .. } in drawn {
+            let (color, text_color) = theme.box_colors(category, highlighted);
+            window.paint_quad(fill(bounds, color));
+            if bounds.size.width == px(columns.len() as f32 / self.graphs.scale) {
+                continue;
+            }
+            // Names stay in sight when their box starts before the left side.
+            let left = bounds.left().max(self.graphs.bounds.left()) + px(3.0);
+            let width = (bounds.right() - left).as_f32();
+            let name = &self.state.profile.funcs[func as usize].name;
+            if let Some(text) = fitted(name, width, &font, window) {
+                texts.push(Text { text, origin: point(left, bounds.top()), color: text_color });
+            }
+        }
+        texts
+    }
+
+    pub fn render_graph(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.state.tree.weight == 0.0 {
+            let name = if self.tab == Tab::FlameGraph { "flame graph" } else { "stack chart" };
+            return self.render_empty(&format!("The {name} is empty"), &theme);
+        }
+        let stack = self.tab == Tab::StackChart;
+        if stack && !self.state.profile.is_timed() {
+            return self.render_empty_because(
+                "The stack chart is empty",
+                "Nobody knows when these samples were",
+                &theme,
+            );
+        }
+        let (viewer, painter) = (cx.entity(), cx.entity());
+        div()
+            .id("graph")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_graph_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.menu = None;
+                    if let Some(hovered) = this.hovered(e.position) {
+                        this.select_box(&hovered, e.position);
+                        this.open_menu(e.position);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.drag.is_none() {
+                    this.graphs.mouse = Some(e.position);
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered {
+                    this.graphs.mouse = None;
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(Self::on_graph_scroll))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let scale = window.scale_factor();
+                        viewer.update(cx, |this, _| this.layout_graph(bounds, scale))
+                    },
+                    move |bounds, drawn, window, cx| {
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            let viewer = painter.read(cx);
+                            let plot = viewer.graphs.plot();
+                            let texts = viewer.paint_graph(drawn, &theme, window);
+                            for text in texts {
+                                text.paint(window, cx);
+                            }
+                            if stack {
+                                for x in [plot.left() - px(1.0), plot.right()] {
+                                    let side = area(x, bounds.top(), px(1.0), bounds.size.height);
+                                    window.paint_quad(fill(side, theme.border));
+                                }
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// Select the box that is at `position`.
+    fn select_box(&mut self, hovered: &Hovered, position: Point<Pixels>) {
+        self.message = None;
+        if self.tab == Tab::StackChart
+            && let Some(span) = &hovered.span
+        {
+            // Among the calls of this node, this one.
+            self.graphs.stack.depth = self.graphs.depth_at(self.tab, position.y).unwrap_or(0);
+            let shown = self.shown_time();
+            let (start, end) = (span.start.max(shown.start), span.end.min(shown.end));
+            self.graphs.stack.time = (start + end) / 2.0;
+        }
+        if self.graph_node() != Some(hovered.node) {
+            self.select_node(hovered.node);
+        }
+    }
+
+    // The mouse
+
+    fn on_graph_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.menu = None;
+        self.drag = Some(Drag::Graph { last: e.position, moved: false });
+        cx.notify();
+    }
+
+    /// It was a click, and not a drag.
+    pub fn click_graph_box(&mut self, position: Point<Pixels>, count: usize) {
+        self.refresh();
+        self.graphs.mouse = Some(position);
+        let Some(hovered) = self.hovered(position) else { return };
+        self.select_box(&hovered, position);
+        // What is selected can already be seen.
+        self.graphs.reveal = false;
+        if count == 2 {
+            let flame = self.tab == Tab::FlameGraph;
+            self.run_in_graph(if flame { Command::ZoomIn } else { Command::ZoomIntoBox });
+        }
+    }
+
+    /// Move what the graph shows along with the mouse.
+    pub fn pan_graph(&mut self, by: Point<Pixels>) {
+        let upwards = self.graphs.upwards(self.tab);
+        let dy = by.y.as_f32();
+        self.graphs.scroll(self.tab, if upwards { dy } else { -dy });
+        if self.tab == Tab::StackChart
+            && let Some(selection) = &self.timeline.selection
+        {
+            let width = self.graphs.plot().size.width.as_f32() as f64;
+            let pixel = (selection.end - selection.start) / width;
+            let start = selection.start - by.x.as_f32() as f64 * pixel;
+            self.timeline.move_selection(&self.state.profile.range, start);
+        }
+    }
+
+    fn on_graph_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (dx, dy) = scroll_delta(e);
+        let keys = &e.modifiers;
+        let before = self.timeline.selection.clone();
+        if self.tab == Tab::StackChart && (keys.control || keys.platform || keys.shift) {
+            // Some systems turn the wheel sideways with Shift.
+            let by = if dy == 0.0 { dx } else { dy };
+            let speed = if keys.shift { 0.003 } else { 0.006 };
+            let plot = self.graphs.plot();
+            let center = ((e.position.x - plot.left()) / plot.size.width).clamp(0.0, 1.0) as f64;
+            let factor = (-by as f64 * speed).exp();
+            self.timeline.scale_selection(&self.state.profile.range, center, factor);
+        } else {
+            self.pan_graph(point(px(dx), px(dy)));
+        }
+        self.stale |= self.timeline.selection != before;
+        cx.notify();
+    }
+}
+
+/// Text to draw over boxes.
+struct Text {
+    text: SharedString,
+    origin: Point<Pixels>,
+    color: Hsla,
+}
+
+impl Text {
+    fn paint(&self, window: &mut Window, cx: &mut App) {
+        let run = TextRun {
+            len: self.text.len(),
+            font: window.text_style().font(),
+            color: self.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(self.text.clone(), TEXT, &[run], None);
+        let _ = line.paint(self.origin, ROW - px(1.0), TextAlign::Left, None, window, cx);
+    }
+}

@@ -1,7 +1,7 @@
 //! The menu of a call node.
 
 use crate::theme::Theme;
-use crate::viewer::Viewer;
+use crate::viewer::{Tab, Viewer};
 use gpui::{Context, Pixels, Point, anchored, deferred, div, prelude::*, px};
 use model::commands::{Command, MAIN_MENU, TRANSFORM_MENU};
 
@@ -47,34 +47,40 @@ impl Viewer {
     /// The parts of the menu, each with its items. Transforms that would do
     /// nothing are left out.
     fn menu_items(&self) -> Vec<Vec<(Action, String)>> {
-        let Some(row) = self.tree.selected() else { return Vec::new() };
-        let func = &self.state.profile.funcs[row.func as usize];
+        let Some((selected, ..)) = self.target() else { return Vec::new() };
+        let func = &self.state.profile.funcs[selected as usize];
         let nodes = &self.state.view.nodes;
         let (mut recursive, mut direct) = (false, false);
         for id in 0..nodes.len() as u32 {
-            if nodes.get(id).item != row.func || recursive && direct {
+            if nodes.get(id).item != selected || recursive && direct {
                 continue;
             }
             let mut next = nodes.get(id).prefix;
-            direct |= next.is_some_and(|caller| nodes.get(caller).item == row.func);
+            direct |= next.is_some_and(|caller| nodes.get(caller).item == selected);
             while let Some(caller) = next {
-                recursive |= nodes.get(caller).item == row.func;
+                recursive |= nodes.get(caller).item == selected;
                 next = nodes.get(caller).prefix.filter(|_| !recursive);
             }
         }
+        let inverted = self.tab == Tab::CallTree && self.tree.is_inverted();
+        let own = match self.tab {
+            Tab::CallTree => (Command::ExpandAll, "Expand all"),
+            Tab::FlameGraph => (Command::ZoomIn, "Zoom into box"),
+            Tab::StackChart => (Command::ZoomIntoBox, "Zoom into its time"),
+        };
         let transforms = TRANSFORMS.iter().filter_map(|(command, text)| {
             let text = match command {
                 Command::CollapseGroup => format!("{text} {}", func.group.as_ref()?),
                 Command::CollapseRecursion if !recursive => return None,
                 Command::CollapseDirectRecursion if !direct => return None,
-                Command::MergeNode if self.tree.is_inverted() => return None,
+                Command::MergeNode if inverted => return None,
                 _ => text.to_string(),
             };
             Some((Action::Run(*command), text))
         });
         vec![
             transforms.collect(),
-            vec![(Action::Run(Command::ExpandAll), "Expand all".into())],
+            vec![(Action::Run(own.0), own.1.into())],
             vec![
                 (Action::Run(Command::CopyName), "Copy function name".into()),
                 (Action::CopyStack, "Copy stack".into()),

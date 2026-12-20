@@ -4,7 +4,7 @@
 //! profile that PROFILE names.
 
 use crate::timeline::Spot;
-use crate::viewer::Viewer;
+use crate::viewer::{Tab, Viewer};
 use gpui::{
     AnyWindowHandle, Entity, HeadlessAppContext, InputEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Window,
@@ -13,7 +13,7 @@ use gpui::{
 use gpui_renderer_wgpu::CosmicTextSystem;
 use model::state::{Selection, State};
 use model::view::ViewOptions;
-use model::{Frame, Func, Marker, MarkerKind, Profile, Thread};
+use model::{Frame, Func, Marker, MarkerKind, NodeId, Profile, Thread};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -136,6 +136,36 @@ impl Screen {
             })
             .collect()
         })
+    }
+
+    /// The functions of a call node of the graph shown.
+    fn path(&self, v: &Viewer, node: NodeId) -> String {
+        let path = v.state.view.nodes.items(node);
+        path.iter().map(|&func| v.state.label(func)).collect()
+    }
+
+    /// The middle of the first box of the functions in `path`.
+    fn in_box(&self, path: &str) -> Point<Pixels> {
+        self.read(|v| {
+            let b = v.graphs.bounds;
+            for y in (0..b.size.height.as_f32() as i32).step_by(4) {
+                let at = |x: i32| b.origin + point(px(x as f32 + 0.5), px(y as f32 + 0.5));
+                let is_box = |x: &i32| {
+                    v.hovered(at(*x)).is_some_and(|hovered| self.path(v, hovered.node) == path)
+                };
+                let width = b.size.width.as_f32() as i32;
+                if let Some(start) = (0..width).find(is_box) {
+                    let end = (start..width).find(|x| !is_box(x)).unwrap_or(width);
+                    return at((start + end) / 2);
+                }
+            }
+            panic!("there is no box of {path}");
+        })
+    }
+
+    /// The functions of the call node selected in graphs.
+    fn selected(&self) -> String {
+        self.read(|v| v.path.iter().map(|&func| v.state.label(func)).collect())
     }
 
     fn message(&self) -> String {
@@ -343,6 +373,192 @@ fn the_menu_of_a_row() {
 }
 
 #[test]
+fn the_flame_graph() {
+    let mut s = screen();
+    s.keys("2");
+    assert_eq!(s.read(|v| v.tab), Tab::FlameGraph);
+    // The outermost functions are at the bottom, and callees side by side.
+    let (a, ab, abc, ae) = (s.in_box("a"), s.in_box("ab"), s.in_box("abc"), s.in_box("ae"));
+    let bottom = s.read(|v| v.graphs.bounds.bottom());
+    assert!(a.y > bottom - px(16.0) && a.y - ab.y == px(16.0) && ab.y - abc.y == px(16.0));
+    assert!(ab.x < ae.x);
+    // It is the same selection as in the tree.
+    s.click(abc);
+    assert_eq!(s.selected(), "abc");
+    assert_eq!(s.rows(), ["a 8", " b 4", "  c* 1", " d 2", " e 2"]);
+    s.keys("down");
+    assert_eq!(s.selected(), "ab");
+    s.keys("right");
+    assert_eq!(s.selected(), "ad");
+    s.keys("end");
+    assert_eq!(s.selected(), "a");
+    s.keys("home");
+    assert_eq!(s.selected(), "abc");
+    s.keys("1 up 2");
+    assert_eq!(s.selected(), "ab");
+    s.keys("i");
+    assert!(s.in_box("abc").y > s.in_box("a").y);
+}
+
+#[test]
+fn zooming_into_boxes() {
+    let mut s = screen();
+    s.keys("2");
+    let width = |s: &Screen, path: &str| {
+        s.read(|v| {
+            let cells = v.graphs.flame.rows.iter().flatten();
+            let mut cells = cells.filter(|cell| s.path(v, cell.node) == path);
+            cells.next().map_or(0, |cell| cell.end - cell.start)
+        })
+    };
+    assert_eq!((width(&s, "a"), width(&s, "ab"), width(&s, "ad")), (1000, 500, 250));
+    let at = s.in_box("ab");
+    s.click(at);
+    let double = |s: &mut Screen| {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let down =
+            MouseDownEvent { position: at, button, modifiers, click_count: 2, first_mouse: false };
+        s.event(down);
+        s.event(MouseUpEvent { position: at, button, modifiers, click_count: 2 });
+    };
+    double(&mut s);
+    assert_eq!((width(&s, "a"), width(&s, "ab"), width(&s, "ad")), (1000, 1000, 0));
+    // It stays after a transform, and comes back with it.
+    s.keys("up c");
+    assert_eq!(width(&s, "ab"), 1000);
+    s.keys("backspace u");
+    assert_eq!(width(&s, "ab"), 500);
+    s.keys("u");
+    assert_eq!(s.message(), "This is the whole graph");
+    // What is selected elsewhere can be seen.
+    s.keys("end up enter");
+    assert_eq!(width(&s, "ab"), 1000);
+    s.click(s.in_track(0, 0.95));
+    assert_eq!((s.selected().as_str(), width(&s, "ae")), ("ae", 250));
+}
+
+#[test]
+fn transforms_in_graphs() {
+    let mut s = Screen::new(profile(), 1000.0, 900.0, false);
+    // With the graph from the top, there is room for the menu below.
+    s.keys("2 i");
+    let at = s.in_box("ab");
+    s.press(at, MouseButton::Right, Modifiers::default());
+    s.release(at, MouseButton::Right, Modifiers::default());
+    assert!(s.read(|v| v.menu.is_some()));
+    s.click(at + point(px(30.0), px(15.0)));
+    assert_eq!(s.read(|v| v.state.transforms().len()), 1);
+    s.in_box("ac");
+    s.keys("backspace");
+    assert_eq!(s.selected(), "ab");
+    s.keys("ctrl-c");
+    assert_eq!(s.message(), "Copied b");
+    s.keys("/ z enter 4");
+    assert_eq!(s.read(|v| (v.state.tree.weight, v.tab)), (0.0, Tab::StackChart));
+    s.keys("down enter f /");
+    s.keys("backspace");
+    s.in_box("abc");
+}
+
+#[test]
+fn graphs_of_an_inverted_tree() {
+    let mut s = screen();
+    s.keys("down i 2");
+    // The tree has only the function, so this is its main call.
+    assert_eq!(s.selected(), "ab");
+    s.click(s.in_box("abc"));
+    assert_eq!(s.selected(), "abc");
+    s.keys("down");
+    assert_eq!(s.selected(), "ab");
+    s.keys("1");
+    assert!(s.rows().contains(&" a* 4".to_string()) || s.rows().contains(&" a* 3".to_string()));
+}
+
+#[test]
+fn the_stack_chart() {
+    let mut s = screen();
+    s.keys("4");
+    // It is below the tracks, at the same place.
+    let (ab, ad) = (s.in_box("ab"), s.in_box("ad"));
+    assert!((ab.x - s.in_track(0, 0.2).x).abs() < px(2.0), "{ab:?}");
+    assert!((ad.x - s.in_track(0, 0.5).x).abs() < px(2.0), "{ad:?}");
+    let top = s.read(|v| v.graphs.bounds.top());
+    assert!(ab.y - top < px(32.0) && ab.y - top > px(16.0));
+    s.click(ad);
+    assert_eq!(s.selected(), "ad");
+    assert_eq!(s.rows()[3], " d* 2");
+    s.keys("left");
+    assert_eq!(s.selected(), "ab");
+    s.keys("up right");
+    // That is the call after the thread was idle.
+    assert_eq!(s.selected(), "a");
+    s.keys("down");
+    assert_eq!(s.selected(), "ae");
+    s.keys("enter");
+    assert_eq!(s.shown(), Some((80.0, 100.0)));
+    assert_eq!(s.rows(), ["a 2", " e* 2"]);
+    s.keys("enter");
+    assert_eq!(s.message(), "This takes all the time shown");
+    s.keys("u");
+    assert_eq!(s.shown(), None);
+    s.keys("u");
+    assert_eq!(s.message(), "This is all the time there is");
+}
+
+#[test]
+fn moving_and_zooming_the_stack_chart() {
+    let mut s = screen();
+    s.keys("4");
+    let at = s.in_box("ab");
+    // Moving does nothing while all the time is shown.
+    s.drag(at, at + point(px(100.0), px(0.0)));
+    assert_eq!((s.shown(), s.selected().as_str()), (None, "a"));
+    let wheel = |s: &mut Screen, y: f32| {
+        let delta = ScrollDelta::Pixels(point(px(0.0), px(y)));
+        let modifiers = Modifiers { control: true, ..Modifiers::default() };
+        s.event(ScrollEvent { position: at, delta, modifiers, ..ScrollEvent::default() });
+    };
+    // Half as long, and 20 is still where it was.
+    wheel(&mut s, 2f32.ln() / 0.006);
+    assert_eq!(s.shown(), Some((10.0, 60.0)));
+    s.in_box("ad");
+    // Before the start there is room for a bit more.
+    assert!(s.in_box("a").x > s.read(|v| v.graphs.bounds.left()));
+    let tenth = s.in_track(0, 0.2).x - s.in_track(0, 0.1).x;
+    s.drag(at, at - point(tenth * 2.0, px(0.0)));
+    assert_eq!(s.shown(), Some((20.0, 70.0)));
+    assert_eq!(s.rows()[0], "a* 4");
+    wheel(&mut s, -1e3);
+    assert_eq!(s.shown(), None);
+}
+
+#[test]
+fn tooltips_have_what_was_running() {
+    let mut s = screen();
+    s.keys("2");
+    s.go(s.in_box("ab"), false);
+    let viewer = s.viewer.clone();
+    let hovered = s.read(|v| v.hovered(v.graphs.mouse.unwrap()).unwrap());
+    s.update(|_, cx| {
+        viewer.update(cx, |v, _| {
+            let breakdown = v.breakdown(hovered.node);
+            assert_eq!((breakdown.total, breakdown.own), (4.0, 3.0));
+            assert_eq!(breakdown.categories.len(), 1);
+        })
+    });
+    // It is not from before a change.
+    s.keys("down");
+    s.drag(s.in_track(0, 0.0), s.in_track(0, 0.197));
+    s.go(s.in_box("ab"), false);
+    s.update(|_, cx| {
+        viewer.update(cx, |v, _| {
+            let node = v.hovered(v.graphs.mouse.unwrap()).unwrap().node;
+            assert_eq!(v.breakdown(node).total, 2.0);
+        })
+    });
+}
+
+#[test]
 fn copying() {
     let mut s = screen();
     s.keys("down down ctrl-c");
@@ -387,15 +603,21 @@ fn without_times_there_is_no_timeline() {
     }
     p.range = 0.0..0.0;
     p.markers.clear();
-    let s = Screen::new(p, 800.0, 500.0, false);
+    let mut s = Screen::new(p, 800.0, 500.0, false);
     assert!(s.read(|v| v.timeline.tracks.is_empty()));
     assert!(!s.rows().is_empty());
+    s.keys("2");
+    s.in_box("ab");
+    s.keys("4 down enter u 1");
 }
 
 #[test]
 fn an_empty_profile() {
     let mut s = Screen::new(Profile::default(), 800.0, 500.0, false);
-    s.keys("down enter f i * ctrl-c end pagedown backspace");
+    for tab in ["1", "2", "4"] {
+        s.keys(tab);
+        s.keys("down enter f i * ctrl-c end pagedown right u backspace");
+    }
     assert!(s.rows().is_empty());
 }
 
@@ -418,4 +640,11 @@ fn pictures() {
     let at = s.in_row(1);
     s.press(at, MouseButton::Right, Modifiers::default());
     s.picture(&directory.join("menu.png"));
+    s.keys("escape backspace 2 up up up");
+    let bounds = s.read(|v| v.graphs.bounds);
+    s.go(point(bounds.left() + px(600.0), bounds.bottom() - px(40.0)), false);
+    s.picture(&directory.join("flame.png"));
+    s.keys("4");
+    s.go(point(bounds.left() + px(600.0), bounds.top() + px(70.0)), false);
+    s.picture(&directory.join("stack.png"));
 }

@@ -2,11 +2,9 @@
 
 mod app;
 mod draw;
-mod flame;
 mod keys;
 mod markers;
 mod sandwich;
-mod stack;
 mod system;
 mod tables;
 #[cfg(test)]

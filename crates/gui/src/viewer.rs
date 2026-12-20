@@ -1,10 +1,12 @@
 //! The window of a profile: what it shows, and what keys and the mouse do.
 
+use crate::graphs::Graphs;
 use crate::input::{InputEvent, TextInput};
 use crate::menu::{self, Menu};
 use crate::paint::{SCROLL_BAR, scroll_thumb, scrolled_at};
 use crate::theme::{FONT_SIZE, ROW, Theme, font_name};
 use crate::timeline::{Highlight, RULER, Spot, Timeline};
+use crate::tooltip::Breakdown;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, KeyDownEvent, Keystroke,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
@@ -12,12 +14,36 @@ use gpui::{
     prelude::*, px,
 };
 use model::commands::{Command, MAIN_MENU, Place, TRANSFORM_MENU, find};
+use model::flame::Position;
 use model::state::{Selection, State};
 use model::text::{brief_length, count_text};
 use model::treeview::{Snapshot, TreeView};
 use model::{FuncId, Profile};
 
 const SPLITTER: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tab {
+    CallTree,
+    FlameGraph,
+    StackChart,
+}
+
+impl Tab {
+    const ALL: [(Tab, Command, &str); 3] = [
+        (Tab::CallTree, Command::CallTree, "Call Tree"),
+        (Tab::FlameGraph, Command::FlameGraph, "Flame Graph"),
+        (Tab::StackChart, Command::StackChart, "Stack Chart"),
+    ];
+
+    fn place(self) -> Place {
+        match self {
+            Tab::CallTree => Place::CallTree,
+            Tab::FlameGraph => Place::FlameGraph,
+            Tab::StackChart => Place::StackChart,
+        }
+    }
+}
 
 /// What moving the mouse does while its button is pressed.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,10 +72,27 @@ pub enum Drag {
     Tree {
         offset: f32,
     },
+    /// Move what a graph shows. It may be only a click, until the mouse moves.
+    Graph {
+        last: Point<Pixels>,
+        moved: bool,
+    },
+}
+
+/// What is shown of the tree, to have it again.
+struct Shown {
+    tree: Snapshot,
+    flame: Position,
 }
 
 pub struct Viewer {
     pub state: State,
+    pub tab: Tab,
+    pub graphs: Graphs,
+    /// The functions of the call node selected in graphs.
+    pub path: Vec<FuncId>,
+    /// Of the last box that the mouse was on.
+    pub breakdown: Option<Breakdown>,
     pub tree: TreeView,
     pub timeline: Timeline,
     pub filter: Entity<TextInput>,
@@ -57,9 +100,9 @@ pub struct Viewer {
     /// What was expanded and selected when the user last changed that.
     kept: Option<Snapshot>,
     /// What the tree had before each transform.
-    history: Vec<Snapshot>,
+    history: Vec<Shown>,
     /// Whether the samples to show changed since the tree was made.
-    stale: bool,
+    pub stale: bool,
     pub list: UniformListScrollHandle,
     /// How many pixels of the names are to the left of those shown.
     pub scrolled_x: f32,
@@ -110,6 +153,10 @@ impl Viewer {
         Viewer {
             message: (!warnings.is_empty()).then(|| warnings.join(" ")),
             state,
+            tab: Tab::CallTree,
+            graphs: Graphs::new(),
+            path: Vec::new(),
+            breakdown: None,
             tree,
             timeline,
             filter,
@@ -143,6 +190,7 @@ impl Viewer {
     fn show_threads(&mut self, threads: Vec<usize>) {
         self.stale = false;
         let kept = self.kept.take().unwrap_or_else(|| self.tree.snapshot());
+        let flame = self.graphs.flame.position(&self.state);
         let other_threads = threads != self.state.selection().threads;
         self.state.select(Selection { threads, range: self.timeline.shown() });
         self.tree.restore(&self.state, &kept);
@@ -154,21 +202,52 @@ impl Viewer {
                 self.kept = None;
             }
         }
+        self.restore_graphs(&flame);
+    }
+
+    /// Show the graphs of the samples that there are now, at `flame`.
+    fn restore_graphs(&mut self, flame: &Position) {
+        self.graphs.flame.restore(&self.state, flame);
+        self.breakdown = None;
+        self.update_path();
+    }
+
+    /// Go on after the user selects something else.
+    pub fn changed_selection(&mut self) {
+        self.kept = None;
+        self.show_selected();
+    }
+
+    fn show_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.graphs.mouse = None;
+        self.show_selected();
+    }
+
+    /// What commands are about: a function, the path to it, and whether that
+    /// is of an inverted tree.
+    pub fn target(&self) -> Option<(FuncId, Vec<FuncId>, bool)> {
+        if self.tab == Tab::CallTree {
+            let func = self.tree.selected()?.func;
+            return Some((func, self.tree.selected_path(), self.tree.is_inverted()));
+        }
+        Some((*self.path.last()?, self.path.clone(), false))
     }
 
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh();
         let text = self.filter.read(cx).text().trim().to_owned();
         let kept = self.kept.take().unwrap_or_else(|| self.tree.snapshot());
+        let flame = self.graphs.flame.position(&self.state);
         self.state.set_filter((!text.is_empty()).then_some(text));
         self.tree.restore(&self.state, &kept);
         self.kept = Some(kept);
+        self.restore_graphs(&flame);
         cx.notify();
     }
 
     fn transform(&mut self, command: Command) {
-        let Some(func) = self.tree.selected().map(|row| row.func) else { return };
-        let (path, inverted) = (self.tree.selected_path(), self.tree.is_inverted());
+        let Some((func, path, inverted)) = self.target() else { return };
         let transform = match self.state.transform_for(command, func, &path, inverted) {
             Ok(transform) => transform,
             Err(message) => {
@@ -176,13 +255,15 @@ impl Viewer {
                 return;
             }
         };
-        let before = self.tree.snapshot();
-        let after = before.transformed(&self.state, &transform);
+        let flame = self.graphs.flame.position(&self.state);
+        let before = Shown { tree: self.tree.snapshot(), flame };
+        let tree = before.tree.transformed(&self.state, &transform);
+        let flame = before.flame.transformed(&self.state, &transform);
         self.state.push_transform(transform);
         self.history.push(before);
-        self.tree.restore(&self.state, &after);
-        self.kept = None;
-        self.show_selected();
+        self.tree.restore(&self.state, &tree);
+        self.restore_graphs(&flame);
+        self.changed_selection();
     }
 
     /// Undo all transforms but the first `count`.
@@ -191,9 +272,9 @@ impl Viewer {
             let before = self.history.swap_remove(count);
             self.history.truncate(count);
             self.state.truncate_transforms(count);
-            self.tree.restore(&self.state, &before);
-            self.kept = None;
-            self.show_selected();
+            self.tree.restore(&self.state, &before.tree);
+            self.restore_graphs(&before.flame);
+            self.changed_selection();
         }
     }
 
@@ -211,7 +292,9 @@ impl Viewer {
 
     /// Tell apart the samples of the selected call node.
     fn update_highlight(&mut self) {
-        let of = (self.state.version(), self.tree.selected_path(), self.tree.is_inverted());
+        self.update_path();
+        let (path, inverted) = self.target().map_or((Vec::new(), false), |(_, p, i)| (p, i));
+        let of = (self.state.version(), path, inverted);
         let threads = &self.state.selection().threads;
         let same = self.highlight.as_ref().is_some_and(|h| h.threads == *threads);
         if (self.highlight.is_none() || !same || of != self.highlighted) && !of.1.is_empty() {
@@ -231,6 +314,7 @@ impl Viewer {
 
     /// Scroll the tree to show the selected row.
     fn show_selected(&mut self) {
+        self.graphs.reveal = true;
         self.list.scroll_to_item(self.tree.cursor.selected, ScrollStrategy::Nearest);
         let width = self.names_width();
         if let Some(row) = self.tree.selected() {
@@ -256,6 +340,37 @@ impl Viewer {
         self.refresh();
         self.message = None;
         cx.notify();
+        self.update_path();
+        match command {
+            Command::CallTree | Command::FlameGraph | Command::StackChart => {
+                let tab = Tab::ALL.iter().find(|tab| tab.1 == command);
+                return self.show_tab(tab.map_or(self.tab, |tab| tab.0));
+            }
+            Command::Filter => {
+                window.focus(&self.filter.read(cx).focus.clone(), cx);
+                return self.filter.update(cx, |filter, cx| filter.select_all(cx));
+            }
+            Command::UndoTransform => {
+                return match self.history.len() {
+                    0 => self.message = Some("There are no transforms to undo".into()),
+                    count => self.undo_transforms(count - 1),
+                };
+            }
+            Command::CopyName => {
+                if let Some((func, ..)) = self.target() {
+                    let name = self.state.profile.funcs[func as usize].name.clone();
+                    self.message = Some(format!("Copied {name}"));
+                    cx.write_to_clipboard(ClipboardItem::new_string(name));
+                }
+                return;
+            }
+            _ if menu::is_transform(command) => return self.transform(command),
+            _ if self.tab != Tab::CallTree => {
+                self.run_in_graph(command);
+                return;
+            }
+            _ => {}
+        }
         let rows = self.tree.rows.len();
         let cursor = &mut self.tree.cursor;
         match command {
@@ -279,35 +394,15 @@ impl Viewer {
                 }
             }
             Command::Invert => return self.invert(),
-            Command::Filter => {
-                window.focus(&self.filter.read(cx).focus.clone(), cx);
-                return self.filter.update(cx, |filter, cx| filter.select_all(cx));
-            }
-            Command::UndoTransform => {
-                return match self.history.len() {
-                    0 => self.message = Some("There are no transforms to undo".into()),
-                    count => self.undo_transforms(count - 1),
-                };
-            }
-            Command::CopyName => {
-                if let Some(row) = self.tree.selected() {
-                    let name = self.state.profile.funcs[row.func as usize].name.clone();
-                    self.message = Some(format!("Copied {name}"));
-                    cx.write_to_clipboard(ClipboardItem::new_string(name));
-                }
-                return;
-            }
-            _ if menu::is_transform(command) => return self.transform(command),
             _ => return,
         }
-        self.kept = None;
-        self.show_selected();
+        self.changed_selection();
     }
 
     /// Copy the functions from the selected one to the outermost.
     pub fn copy_stack(&mut self, cx: &mut Context<Self>) {
-        let mut path = self.tree.selected_path();
-        if !self.tree.is_inverted() {
+        let Some((_, mut path, inverted)) = self.target() else { return };
+        if !inverted {
             path.reverse();
         }
         let names: Vec<&str> = path.iter().map(|&func| self.state.label(func)).collect();
@@ -334,8 +429,8 @@ impl Viewer {
                 "C-q" | "C-w" => return window.remove_window(),
                 // That would close the window by mistake.
                 "q" => None,
-                key => find(MAIN_MENU, Place::CallTree, key)
-                    .or_else(|| find(TRANSFORM_MENU, Place::CallTree, key)),
+                key => find(MAIN_MENU, self.tab.place(), key)
+                    .or_else(|| find(TRANSFORM_MENU, self.tab.place(), key)),
             };
             let Some(command) = command else { return };
             self.run(command, window, cx);
@@ -417,13 +512,7 @@ impl Viewer {
         let thread = &self.state.profile.threads[self.timeline.tracks[track].thread];
         let node = thread.sample_at(time).and_then(|i| self.state.view.node(thread.stacks[i]));
         if let Some(node) = node {
-            let mut path = self.state.view.nodes.items(node);
-            if self.tree.is_inverted() {
-                path.reverse();
-            }
-            self.tree.select_path(&self.state, &path);
-            self.kept = None;
-            self.show_selected();
+            self.select_node(node);
         }
     }
 
@@ -466,13 +555,28 @@ impl Viewer {
                 timeline.scroll_to(scrolled_at(at, shown, shown, timeline.content_height()));
             }
             Drag::Tree { offset } => self.scroll_tree(e.position, offset),
+            Drag::Graph { last, moved } => {
+                let by = e.position - last;
+                if moved || by.x.abs().max(by.y.abs()) >= px(3.0) {
+                    self.drag = Some(Drag::Graph { last: e.position, moved: true });
+                    self.pan_graph(by);
+                }
+            }
         }
         self.stale |= self.timeline.selection != before;
         cx.notify();
     }
 
     fn on_drag_end(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
-        if let Some(Drag::Select { time, moved: false, .. }) = self.drag.take() {
+        let drag = self.drag.take();
+        if let Some(Drag::Graph { moved, .. }) = drag {
+            if moved {
+                self.graphs.mouse = Some(e.position);
+            } else {
+                self.click_graph_box(e.position, e.click_count);
+            }
+        }
+        if let Some(Drag::Select { time, moved: false, .. }) = drag {
             // It was a click.
             let outside = |range: &std::ops::Range<f64>| !range.contains(&time);
             if self.timeline.selection.as_ref().is_some_and(outside) {
@@ -676,64 +780,99 @@ impl Viewer {
 
     fn render_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let inverted = self.tree.is_inverted();
+        let several = self.state.selection().threads.len() > 1;
+        let only = (several && self.tab == Tab::StackChart).then(|| {
+            let thread = &self.state.profile.threads[self.chart_thread()];
+            format!("Shows only “{}” of the threads selected", thread.name)
+        });
         bar(25.0, theme)
             .bg(theme.raised)
-            .child(
-                div()
-                    .id("invert")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(11.0))
-                    .child(
-                        div()
-                            .size(px(13.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(2.0))
-                            .border_1()
-                            .border_color(theme.arrow)
-                            .text_size(px(10.0))
-                            .when(inverted, |this| {
-                                this.bg(theme.chosen).text_color(gpui::white()).child("✓")
-                            }),
-                    )
-                    .child("Invert call stack")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run(Command::Invert, window, cx);
-                    })),
-            )
+            .when(self.tab == Tab::CallTree, |this| {
+                this.child(
+                    div()
+                        .id("invert")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(11.0))
+                        .child(
+                            div()
+                                .size(px(13.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(2.0))
+                                .border_1()
+                                .border_color(theme.arrow)
+                                .text_size(px(10.0))
+                                .when(inverted, |this| {
+                                    this.bg(theme.chosen).text_color(gpui::white()).child("✓")
+                                }),
+                        )
+                        .child("Invert call stack")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run(Command::Invert, window, cx);
+                        })),
+                )
+            })
+            .children(only.map(|only| div().px(px(11.0)).text_color(theme.dim_text).child(only)))
             .child(div().flex_1())
             .child("Filter stacks:")
             .child(div().w(px(300.0)).h(px(20.0)).mx(px(4.0)).child(self.filter.clone()))
     }
 
-    fn render_tabs(&self, theme: &Theme) -> impl IntoElement + use<> {
-        let tab = div()
-            .flex()
-            .justify_center()
-            .min_w(px(104.0))
-            .h_full()
-            .pt(px(4.0))
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.raised)
-            .text_size(px(12.0))
-            .relative()
-            .child(div().absolute().top_0().left_0().w_full().h(px(2.0)).bg(theme.accent))
-            .child("Call Tree");
+    fn render_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tabs = Tab::ALL.into_iter().map(|(tab, command, name)| {
+            let chosen = tab == self.tab;
+            let line = if chosen { theme.accent } else { gpui::transparent_black() };
+            let (hover, hover_line) = (theme.tab_hover, theme.tab_hover_line);
+            div()
+                .id(name)
+                .group(name)
+                .flex()
+                .justify_center()
+                .min_w(px(104.0))
+                .px(px(16.0))
+                .h_full()
+                .pt(px(4.0))
+                .border_r_1()
+                .border_b_1()
+                .text_size(px(12.0))
+                .relative()
+                .map(|this| match chosen {
+                    true => this.border_color(theme.raised).bg(theme.raised),
+                    false => this.border_color(theme.border).hover(move |this| this.bg(hover)),
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(2.0))
+                        .bg(line)
+                        .when(!chosen, |this| {
+                            this.group_hover(name, move |this| this.bg(hover_line))
+                        }),
+                )
+                .child(name)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.run(command, window, cx);
+                }))
+        });
+        let tabs: Vec<_> = tabs.collect();
         div()
             .flex()
             .flex_none()
             .h(px(28.0))
             .bg(theme.lowered)
-            .child(tab)
+            .children(tabs)
             .child(div().flex_1().h_full().border_b_1().border_color(theme.border))
     }
 }
 
-fn scroll_delta(e: &ScrollEvent) -> (f32, f32) {
+pub fn scroll_delta(e: &ScrollEvent) -> (f32, f32) {
     match e.delta {
         ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
         ScrollDelta::Lines(p) => (p.x * 3.0 * ROW.as_f32(), p.y * 3.0 * ROW.as_f32()),
@@ -797,6 +936,7 @@ impl Render for Viewer {
         let theme = Theme::of(window);
         let timed = !self.timeline.tracks.is_empty();
         let name = self.state.profile.product.clone().map_or(self.title.clone(), Into::into);
+        let tooltip = self.render_tooltip(&theme, window);
         let dragging = self.drag.is_some().then(|| cx.entity());
         div()
             .size_full()
@@ -844,10 +984,13 @@ impl Render for Viewer {
                         ),
                 )
             })
-            .child(self.render_tabs(&theme))
+            .child(self.render_tabs(&theme, cx))
             .child(self.render_settings(&theme, cx))
             .child(bar(24.0, &theme).bg(theme.raised).child(self.render_transforms(&theme, cx)))
-            .child(self.render_tree(theme, window, cx))
+            .child(match self.tab {
+                Tab::CallTree => self.render_tree(theme, window, cx).into_any_element(),
+                _ => self.render_graph(theme, cx),
+            })
             .children(self.message.clone().map(|message| {
                 div()
                     .flex_none()
@@ -860,6 +1003,7 @@ impl Render for Viewer {
                     .child(message)
             }))
             .children(self.render_menu(&theme, cx))
+            .children(tooltip)
             // The mouse can leave the window, or what it was pressed on.
             .children(dragging.map(|viewer| {
                 canvas(

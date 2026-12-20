@@ -459,3 +459,27 @@ fn where_matches_are() {
     assert_eq!(match_ranges("AB, b", "cabAb"), [1..3, 3..5]);
     assert!(match_ranges(" ,", "cab").is_empty());
 }
+
+#[test]
+fn columns_have_the_box_in_their_middle() {
+    let span = |start, end| Span { start, end, node: 0 };
+    let row = vec![span(0.0, 30.0), span(30.0, 34.0), span(34.0, 36.0), span(62.0, 80.0)];
+    let chart = Chart { rows: vec![row] };
+    assert_eq!(chart.columns(0, &(0.0..100.0), 10), [(0..3, 0), (3..4, 2), (6..8, 3)]);
+    assert_eq!(chart.columns(0, &(20.0..40.0), 4), [(0..2, 0), (2..3, 1)]);
+    assert_eq!(chart.columns(1, &(0.0..100.0), 10), []);
+    // As if each column were looked up.
+    let profile = synthetic::profile(1, 3000);
+    let view = View::new(&profile, &ViewOptions::default());
+    let chart = Chart::stack_chart(&profile, &view, &profile.threads[0]);
+    let range = profile.range.start + 3.0..profile.range.end * 0.7;
+    for row in 0..chart.rows.len() {
+        let columns = chart.columns(row, &range, 777);
+        let size = (range.end - range.start) / 777.0;
+        for column in 0..777 {
+            let middle = range.start + (column as f64 + 0.5) * size;
+            let found = columns.iter().find(|(columns, _)| columns.contains(&column));
+            assert_eq!(found.map(|&(_, i)| &chart.rows[row][i]), chart.at(row, middle));
+        }
+    }
+}

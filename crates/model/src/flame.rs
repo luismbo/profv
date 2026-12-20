@@ -1,13 +1,13 @@
 //! The flame graph: which box is selected, what it is zoomed into, and the
 //! cells of each box.
 
-use model::layout::Chart;
-use model::state::State;
-use model::stats::Merged;
-use model::tree::CallTree;
-use model::treeview::transformed_path;
-use model::view::{Transform, View};
-use model::{FuncId, NodeId};
+use crate::layout::Chart;
+use crate::state::State;
+use crate::stats::Merged;
+use crate::tree::CallTree;
+use crate::treeview::transformed_path;
+use crate::view::{Transform, View};
+use crate::{FuncId, NodeId};
 use std::ops::Range;
 
 /// A call node on the screen.
@@ -139,7 +139,8 @@ impl FlameGraph {
         while let Some(node) = next.filter(|&node| total(node) <= total(zoom)) {
             next = state.view.nodes.get(node).prefix;
         }
-        self.zoom_to(next);
+        // One with all the samples looks the same as the whole graph.
+        self.zoom_to(next.filter(|&node| total(node) < state.tree.weight));
         true
     }
 
@@ -305,10 +306,10 @@ fn is_caller(state: Graph, caller: NodeId, node: NodeId) -> bool {
 
 /// The cells of the boxes of a row, for `range` to take up `width` columns.
 /// Those too narrow for a column share the ones that are left.
-fn cells(row: &[model::layout::Span], range: &Range<f64>, width: usize) -> Vec<Cell> {
+fn cells(row: &[crate::layout::Span], range: &Range<f64>, width: usize) -> Vec<Cell> {
     let scale = width as f64 / (range.end - range.start);
     let column = |position: f64| ((position - range.start) * scale).clamp(0.0, width as f64);
-    let bounds = |span: &model::layout::Span| {
+    let bounds = |span: &crate::layout::Span| {
         (column(span.start).round() as usize, column(span.end).round() as usize)
     };
     let mut taken = vec![false; width];
@@ -339,7 +340,7 @@ fn cells(row: &[model::layout::Span], range: &Range<f64>, width: usize) -> Vec<C
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::layout::Span;
+    use crate::layout::Span;
 
     #[test]
     fn cells_share_columns_only_if_narrow() {

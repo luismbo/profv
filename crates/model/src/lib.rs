@@ -7,9 +7,11 @@
 
 pub mod commands;
 pub mod cursor;
+pub mod flame;
 pub mod inverted;
 pub mod layout;
 pub mod paths;
+pub mod stack;
 pub mod state;
 pub mod stats;
 pub mod synthetic;

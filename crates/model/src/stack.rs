@@ -1,8 +1,8 @@
 //! The stack chart: the calls of a thread over time.
 
-use model::NodeId;
-use model::layout::Chart;
-use model::state::State;
+use crate::NodeId;
+use crate::layout::Chart;
+use crate::state::State;
 use std::ops::Range;
 
 /// A box on the screen.
@@ -30,6 +30,12 @@ pub struct StackChart {
     pub markers: bool,
 }
 
+impl Default for StackChart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StackChart {
     pub fn new() -> Self {
         StackChart {
@@ -46,6 +52,10 @@ impl StackChart {
 
     pub fn set_width(&mut self, width: usize) {
         self.width = width.max(1);
+    }
+
+    pub fn chart(&self) -> &Chart {
+        &self.chart
     }
 
     pub fn depths(&self) -> usize {
@@ -139,7 +149,7 @@ impl StackChart {
     pub fn select(&mut self, state: &State, node: NodeId) {
         let depth = state.view.nodes.items(node).len() - 1;
         let Some(row) = self.chart.rows.get(depth) else { return };
-        let inside = |span: &model::layout::Span| {
+        let inside = |span: &crate::layout::Span| {
             span.start.max(self.range.start)..span.end.min(self.range.end)
         };
         let shown = row.iter().filter(|span| span.node == node).map(inside);
