@@ -1,4 +1,5 @@
-//! Text reports of profiles, for people and programs.
+//! Text reports of profiles, for people and programs, and the terminal
+//! interface.
 
 mod args;
 mod output;

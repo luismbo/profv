@@ -30,6 +30,8 @@ pub enum Command {
     Callers(Callers),
     /// Show what markers recorded, such as garbage collections
     Markers(Markers),
+    /// Explore a profile in the terminal
+    Tui(Tui),
 }
 
 #[derive(Args)]
@@ -149,6 +151,19 @@ pub struct Callers {
     /// Show this many callers and callees, or 0 for all
     #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
     pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct Tui {
+    /// The profile, or - for the standard input
+    pub file: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
 }
 
 #[derive(Args)]

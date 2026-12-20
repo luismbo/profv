@@ -56,6 +56,11 @@ impl PathTable {
         })
     }
 
+    /// The id of the path with `item` after `prefix`, if it is there.
+    pub fn find(&self, prefix: Option<u32>, item: u32) -> Option<u32> {
+        self.ids.get(&Node { prefix, item }.key()).copied()
+    }
+
     /// The id of the path with `items`, or `None` without any.
     pub fn intern_path(&mut self, items: impl IntoIterator<Item = u32>) -> Option<u32> {
         items.into_iter().fold(None, |prefix, item| Some(self.intern(prefix, item)))

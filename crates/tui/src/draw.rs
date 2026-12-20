@@ -1,0 +1,334 @@
+//! Drawing the views. Colors are those of the terminal, to suit any theme.
+
+use crate::app::{App, Ask, Panel};
+use crate::tables::{Picker, Relation, Sort};
+use model::commands::{Command, Group, Place};
+use model::{FuncId, Kind};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
+
+const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
+const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+const KEY: Style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+const BAR: Style = Style::new().add_modifier(Modifier::REVERSED);
+const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+/// The width of the columns before names in the call tree.
+const TREE_COLUMNS: usize = 29;
+
+impl App {
+    pub fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        let trail = self.trail();
+        let panel = self.panel_lines(area);
+        let [title, steps, header, body, bottom] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(trail.is_some() as u16),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(panel.len().max(1) as u16),
+        ])
+        .areas(area);
+        self.body = body;
+        let (cursor, count) = self.cursor();
+        cursor.scroll(count, body.height as usize);
+
+        let name = match self.place {
+            Place::FunctionList => "Function list",
+            Place::Callers => "Callers and callees",
+            _ if self.tree.is_inverted() => "Inverted call tree",
+            _ => "Call tree",
+        };
+        let text = format!(" {name}: {}", self.state.summary());
+        frame.render_widget(Paragraph::new(text).style(BAR.patch(BOLD)), title);
+        if let Some(trail) = trail {
+            frame.render_widget(trail, steps);
+        }
+        let (columns, rows) = match self.place {
+            Place::FunctionList => self.function_rows(),
+            Place::Callers => self.caller_rows(),
+            _ => self.tree_rows(),
+        };
+        frame.render_widget(Paragraph::new(columns).style(BOLD), header);
+        let empty = rows.is_empty();
+        frame.render_widget(Paragraph::new(rows), body);
+        if empty {
+            let searching = self.place == Place::FunctionList && self.search.is_some();
+            let text = if searching && self.state.tree.weight > 0.0 {
+                " No function matches the search: s changes it"
+            } else {
+                " Nothing to show"
+            };
+            frame.render_widget(Paragraph::new(text).style(DIM), body);
+        }
+        self.draw_bottom(frame, bottom, panel);
+    }
+
+    /// The rows of the view to draw, as indices.
+    fn visible(&mut self) -> std::ops::Range<usize> {
+        let height = self.body.height as usize;
+        let (cursor, count) = self.cursor();
+        cursor.top..count.min(cursor.top + height)
+    }
+
+    fn name_style(&self, func: FuncId) -> Style {
+        if self.matching.get(func as usize) == Some(&true) {
+            return Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        }
+        match self.state.profile.funcs[func as usize].kind {
+            Kind::Code => Style::new(),
+            Kind::Foreign => Style::new().fg(Color::Blue),
+            Kind::Assembly => Style::new().fg(Color::Cyan),
+            Kind::Gc => Style::new().fg(Color::Magenta),
+            Kind::Unknown => DIM,
+            Kind::Group => Style::new().fg(Color::Green),
+        }
+    }
+
+    /// A row with `numbers` before `name`.
+    fn row(
+        &self,
+        selected: bool,
+        numbers: String,
+        indent: &str,
+        name: Span<'static>,
+    ) -> Line<'static> {
+        let line = Line::from(vec![numbers.into(), Span::raw(indent.to_owned()), name]);
+        if selected { line.style(SELECTED) } else { line }
+    }
+
+    fn tree_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let visible = self.visible();
+        let selected = self.tree.cursor.selected;
+        let width = (self.body.width as usize).saturating_sub(TREE_COLUMNS);
+        // Shift a deep tree to show the selected function.
+        let shift = self.tree.selected().map_or(0, |row| {
+            let name = self.state.label(row.func).chars().count();
+            (2 * row.depth + 2 + name).saturating_sub(width).min(2 * row.depth)
+        });
+        let rows = visible.map(|i| {
+            let row = &self.tree.rows[i];
+            let own = if row.own == 0.0 { "-".into() } else { self.state.weight_text(row.own) };
+            let numbers = format!(
+                "{:>10} {:>5.1}% {own:>10} ",
+                self.state.weight_text(row.total),
+                self.state.percent(row.total),
+            );
+            let mark = match (row.expandable, row.expanded) {
+                (false, _) => "  ",
+                (_, true) => "▾ ",
+                (_, false) => "▸ ",
+            };
+            let label = self.state.label(row.func);
+            let mut indent = format!("{}{mark}", "  ".repeat(row.depth));
+            let mut name = label.to_owned();
+            if shift > 0 {
+                // It takes the place of what is cut.
+                let cut = indent.chars().count().min(shift + 1);
+                let rest = shift + 1 - cut;
+                indent = format!("‹{}", indent.chars().skip(cut).collect::<String>());
+                name = label.chars().skip(rest).collect();
+            }
+            self.row(i == selected, numbers, &indent, Span::styled(name, self.name_style(row.func)))
+        });
+        let rows = rows.collect();
+        (format!("{:>10} {:>6} {:>10}   Function", "Total", "%", "Self"), rows)
+    }
+
+    fn function_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let visible = self.visible();
+        let selected = self.functions.cursor.selected;
+        let state = &self.state;
+        let rows = visible.map(|i| {
+            let row = &self.functions.rows[i];
+            let numbers = format!(
+                "{:>10} {:>5.1}% {:>10} {:>5.1}%  ",
+                state.weight_text(row.own),
+                state.percent(row.own),
+                state.weight_text(row.total),
+                state.percent(row.total),
+            );
+            let name = Span::styled(state.label(row.func).to_owned(), self.name_style(row.func));
+            self.row(i == selected, numbers, "", name)
+        });
+        let rows = rows.collect();
+        let mark = |sort, name| {
+            if self.functions.sort == sort { format!("▾{name}") } else { String::from(name) }
+        };
+        let (own, total) = (mark(Sort::Own, "Self"), mark(Sort::Total, "Total"));
+        let name = mark(Sort::Name, "Function");
+        (format!("{own:>10} {:>6} {total:>10} {:>6}  {name}", "%", "%"), rows)
+    }
+
+    fn caller_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let visible = self.visible();
+        let callers = self.callers.as_ref().expect("the view has a function");
+        let rows = visible.map(|i| {
+            let (relation, func, weight) = callers.rows[i];
+            let percent = 100.0 * weight / callers.total;
+            let relation = match relation {
+                Relation::Caller => "caller",
+                Relation::This => "",
+                Relation::Callee => "callee",
+            };
+            let numbers =
+                format!("{:>10} {percent:>5.1}%  {relation:<8}", self.state.weight_text(weight));
+            let name = match func {
+                Some(func) if func == callers.func && relation.is_empty() => {
+                    let style = self.name_style(func).patch(BOLD);
+                    Span::styled(self.state.label(func).to_owned(), style)
+                }
+                Some(func) => {
+                    Span::styled(self.state.label(func).to_owned(), self.name_style(func))
+                }
+                None => Span::styled("(nothing)", DIM),
+            };
+            let indent = if relation.is_empty() { "" } else { "  " };
+            self.row(i == callers.cursor.selected, numbers, indent, name)
+        });
+        let rows = rows.collect();
+        (format!("{:>10} {:>6}  {:<8}Function", "Samples", "%", ""), rows)
+    }
+
+    /// The transforms, filter and search, if any.
+    fn trail(&self) -> Option<Line<'static>> {
+        let state = &self.state;
+        let mut spans: Vec<Span> = Vec::new();
+        for transform in state.transforms() {
+            spans.push(Span::styled(" › ", DIM));
+            spans.push(state.transform_text(transform).into());
+        }
+        let search = self.search.as_deref();
+        for (name, value) in [("filter", state.filter()), ("search", search)] {
+            if let Some(value) = value {
+                spans.push(Span::styled(format!("  {name}: "), DIM));
+                spans.push(Span::styled(value.to_owned(), Style::new().fg(Color::Yellow)));
+            }
+        }
+        // If it doesn't fit, the last ones matter more.
+        let width = self.body.width as usize;
+        while width > 0 && spans.len() > 2 && Line::from(spans.clone()).width() > width {
+            spans.drain(..2);
+            spans[0] = Span::styled(" … › ", DIM);
+        }
+        (!spans.is_empty()).then(|| spans.into())
+    }
+
+    /// The lines of the panel at the bottom, if it has more than one.
+    fn panel_lines(&self, area: Rect) -> Vec<Line<'static>> {
+        let most = (area.height as usize).saturating_sub(4).max(1);
+        let mut lines = match &self.panel {
+            Some(Panel::Menu { title, groups }) => {
+                let is_on = |command| match command {
+                    Command::Invert => Some(self.tree.is_inverted()),
+                    _ => None,
+                };
+                let mut lines = vec![Line::styled(format!(" {title}"), BAR)];
+                lines.extend(menu_lines(groups, self.place, area.width as usize, &is_on));
+                if !self.message.is_empty() {
+                    lines.truncate(most - 1);
+                    lines.push(Line::raw(format!(" {}", self.message)));
+                }
+                lines
+            }
+            Some(Panel::Picker(picker)) => picker_lines(picker, most.min(12)),
+            _ => Vec::new(),
+        };
+        lines.truncate(most);
+        lines
+    }
+
+    fn draw_bottom(&self, frame: &mut Frame, area: Rect, panel: Vec<Line<'static>>) {
+        frame.render_widget(Clear, area);
+        let (label, text) = match &self.panel {
+            Some(Panel::Prompt { ask: Ask::Filter, text }) => {
+                (" Show only samples with (a,b,...): ", text)
+            }
+            Some(Panel::Prompt { ask: Ask::Search, text }) => (" Search (a,b,...): ", text),
+            Some(Panel::Picker(picker)) => {
+                let column = picker.title.len() + 3 + Line::raw(&picker.typed).width();
+                frame.render_widget(Paragraph::new(panel), area);
+                frame.set_cursor_position((area.x + (column as u16).min(area.width - 1), area.y));
+                return;
+            }
+            Some(_) => return frame.render_widget(Paragraph::new(panel), area),
+            None => {
+                let message = format!(" {}", self.message);
+                return frame.render_widget(Paragraph::new(message), area);
+            }
+        };
+        // If it doesn't fit, show the end, where one types.
+        let room = (area.width as usize).saturating_sub(label.len() + 1);
+        let cut = text.chars().count().saturating_sub(room);
+        let shown: String = text.chars().skip(cut).collect();
+        let column = label.len() + Line::raw(&shown).width();
+        let line = Line::from(vec![Span::styled(label, BOLD), shown.into()]);
+        frame.render_widget(Paragraph::new(line), area);
+        frame.set_cursor_position((area.x + (column as u16).min(area.width - 1), area.y));
+    }
+}
+
+/// A menu's groups for `place`, side by side in as many columns as fit.
+fn menu_lines(
+    groups: &[Group],
+    place: Place,
+    width: usize,
+    is_on: &dyn Fn(Command) -> Option<bool>,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Where the groups side by side begin, and the column after them.
+    let (mut top, mut column) = (0, 0);
+    for group in groups.iter().filter(|g| g.place == Place::Anywhere || g.place == place) {
+        let key = group.items.iter().map(|item| item.keys[0].len()).max().unwrap_or(0);
+        let mut block = vec![Line::styled(format!(" {}", group.title), BOLD)];
+        for item in group.items {
+            let mut spans = vec![
+                Span::styled(format!("  {:<key$}", item.keys[0]), KEY),
+                Span::raw(format!(" {}", item.text)),
+            ];
+            if let Some(on) = is_on(item.command) {
+                spans.push(Span::styled(if on { " [on]" } else { " [off]" }, DIM));
+            }
+            block.push(spans.into());
+        }
+        let needed = block.iter().map(Line::width).max().unwrap_or(0) + 2;
+        if column > 0 && column + needed > width {
+            (top, column) = (lines.len(), 0);
+        }
+        for (i, cells) in block.into_iter().enumerate() {
+            if lines.len() == top + i {
+                lines.push(Line::default());
+            }
+            let line = &mut lines[top + i];
+            let padding = column.saturating_sub(line.width());
+            line.spans.push(" ".repeat(padding).into());
+            let style = cells.style;
+            line.spans.extend(cells.spans.into_iter().map(|span| span.patch_style(style)));
+        }
+        column += needed;
+    }
+    lines
+}
+
+fn picker_lines(picker: &Picker, height: usize) -> Vec<Line<'static>> {
+    let shown = picker.shown();
+    let room = height.saturating_sub(1);
+    let mut cursor = picker.cursor;
+    cursor.top = cursor.selected.saturating_sub(room / 2);
+    cursor.scroll(shown.len(), room);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" {}: ", picker.title), BOLD),
+        picker.typed.clone().into(),
+    ])];
+    for (i, (_, item)) in shown.iter().enumerate().skip(cursor.top).take(room) {
+        let line = Line::raw(format!("   {item}"));
+        lines.push(if i == cursor.selected { line.style(SELECTED) } else { line });
+    }
+    if shown.is_empty() {
+        lines.push(Line::styled("   Nothing matches", DIM));
+    }
+    lines
+}

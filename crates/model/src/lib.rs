@@ -5,11 +5,14 @@
 //! transforms and filters, and a `CallTree` the samples of some threads and
 //! time, over the nodes of a view.
 
+pub mod commands;
 pub mod inverted;
 pub mod layout;
 pub mod paths;
+pub mod state;
 pub mod stats;
 pub mod synthetic;
+pub mod text;
 pub mod tree;
 pub mod view;
 

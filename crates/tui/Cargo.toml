@@ -1,0 +1,12 @@
+[package]
+name = "tui"
+description = "Views of profiles in a terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+model = { path = "../model" }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

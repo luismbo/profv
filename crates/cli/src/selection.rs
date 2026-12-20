@@ -3,8 +3,8 @@
 use crate::args::{Input, Samples, Stacks};
 use anyhow::{Context, Result, bail};
 use clap::ArgMatches;
-use model::tree::CallTree;
-use model::view::{Transform, View, ViewOptions};
+use model::state::{Selection, State};
+use model::view::{Transform, ViewOptions};
 use model::{FuncId, Profile};
 use std::ops::Range;
 
@@ -41,30 +41,23 @@ fn parse_range(text: &str, full: &Range<f64>) -> Result<Range<f64>> {
 }
 
 /// The threads and time that the options choose.
-pub struct Selection {
-    pub threads: Vec<usize>,
-    pub range: Option<Range<f64>>,
-}
-
-impl Selection {
-    pub fn new(profile: &Profile, options: &Samples) -> Result<Self> {
-        let mut threads = Vec::new();
+pub fn select(profile: &Profile, options: &Samples) -> Result<Selection> {
+    let mut selection = Selection::all(profile);
+    if !options.thread.is_empty() {
+        selection.threads.clear();
         for wanted in &options.thread {
-            threads.extend(find_threads(profile, wanted)?);
+            selection.threads.extend(find_threads(profile, wanted)?);
         }
-        if options.thread.is_empty() {
-            threads.extend(0..profile.threads.len());
-        }
-        threads.sort_unstable();
-        threads.dedup();
-        let range = options.range.as_deref().map(|text| {
-            if !profile.is_timed() {
-                bail!("this profile doesn't say when samples were taken, so it has no ranges");
-            }
-            parse_range(text, &profile.range)
-        });
-        Ok(Selection { threads, range: range.transpose()? })
+        selection.threads.sort_unstable();
+        selection.threads.dedup();
     }
+    if let Some(text) = &options.range {
+        if !profile.is_timed() {
+            bail!("this profile doesn't say when samples were taken, so it has no ranges");
+        }
+        selection.range = Some(parse_range(text, &profile.range)?);
+    }
+    Ok(selection)
 }
 
 fn find_threads(profile: &Profile, wanted: &str) -> Result<Vec<usize>> {
@@ -171,32 +164,16 @@ fn transforms(
 }
 
 /// A profile, and what the options choose of it.
-pub struct Shown {
-    pub profile: Profile,
-    pub labels: Vec<String>,
-    pub selection: Selection,
-    pub view: View,
-    pub tree: CallTree,
-}
-
-impl Shown {
-    pub fn new(
-        input: &Input,
-        samples: &Samples,
-        stacks: &Stacks,
-        matches: &ArgMatches,
-    ) -> Result<Self> {
-        let mut profile = open(input)?;
-        let mut labels = profile.labels();
-        let selection = Selection::new(&profile, samples)?;
-        let transforms = transforms(&mut profile, &mut labels, stacks, matches)?;
-        let options = ViewOptions { transforms, filter: stacks.filter.clone() };
-        let view = View::new(&profile, &options);
-        let tree = CallTree::new(&profile, &view, &selection.threads, selection.range.as_ref());
-        Ok(Shown { profile, labels, selection, view, tree })
-    }
-
-    pub fn percent(&self, weight: f64) -> f64 {
-        if self.tree.weight > 0.0 { 100.0 * weight / self.tree.weight } else { 0.0 }
-    }
+pub fn shown(
+    input: &Input,
+    samples: &Samples,
+    stacks: &Stacks,
+    matches: &ArgMatches,
+) -> Result<State> {
+    let mut profile = open(input)?;
+    let mut labels = profile.labels();
+    let selection = select(&profile, samples)?;
+    let transforms = transforms(&mut profile, &mut labels, stacks, matches)?;
+    let options = ViewOptions { transforms, filter: stacks.filter.clone() };
+    Ok(State::new(profile, selection, options))
 }

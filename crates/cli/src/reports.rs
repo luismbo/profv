@@ -1,8 +1,8 @@
 //! The reports.
 
-use crate::args::{Callers, Command, Info, Markers, Report, Tree};
+use crate::args::{Callers, Command, Info, Input, Markers, Report, Tree};
 use crate::output::*;
-use crate::selection::{Selection, Shown, find_function, open, parse_time};
+use crate::selection::{find_function, open, parse_time, select, shown};
 use anyhow::{Result, bail};
 use clap::ArgMatches;
 use model::inverted::InvertedTree;
@@ -20,6 +20,12 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Tree(options) => tree(options, matches),
         Command::Callers(options) => callers(options, matches),
         Command::Markers(options) => markers(options),
+        Command::Tui(options) => {
+            let input =
+                Input { file: options.file.clone(), event: options.event.clone(), json: false };
+            tui::run(shown(&input, &options.samples, &options.stacks, matches)?)?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -106,7 +112,7 @@ fn capital(word: &str) -> String {
 }
 
 fn report(options: &Report, matches: &ArgMatches) -> Result<String> {
-    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let shown = shown(&options.input, &options.samples, &options.stacks, matches)?;
     let mut rows = stats::functions(&shown.profile, &shown.view, &shown.tree);
     if options.by_total {
         rows.sort_by(|a, b| b.total.total_cmp(&a.total).then(b.own.total_cmp(&a.own)));
@@ -134,7 +140,7 @@ fn report(options: &Report, matches: &ArgMatches) -> Result<String> {
         return Ok(json_text(&value));
     }
     let mut out = warnings(&shown.profile);
-    writeln!(out, "{}\n", summary(&shown))?;
+    writeln!(out, "{}\n", shown.summary())?;
     writeln!(out, "{:>10} {:>6}  {:>10} {:>6}  Function", "Self", "%", "Total", "%")?;
     for row in &rows[..count] {
         let weight = |weight| weight_text(weight, shown.profile.unit);
@@ -163,7 +169,7 @@ struct Line {
 }
 
 fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
-    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let shown = shown(&options.input, &options.samples, &options.stacks, matches)?;
     let least = options.min_percent / 100.0 * shown.tree.weight;
     let mut inverted = options.inverted.then(|| InvertedTree::new(&shown.view, &shown.tree));
     let mut lines: Vec<Line> = Vec::new();
@@ -231,7 +237,7 @@ fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
     }
     let mut out = warnings(&shown.profile);
     let order = if options.inverted { ", callers below what they called" } else { "" };
-    writeln!(out, "{}{order}\n", summary(&shown))?;
+    writeln!(out, "{}{order}\n", shown.summary())?;
     writeln!(out, "{:>10} {:>6}  {:>10}  Function", "Total", "%", "Self")?;
     for Line { depth, func, own, total } in lines {
         let own = if own == 0.0 { "-".into() } else { weight_text(own, shown.profile.unit) };
@@ -262,7 +268,7 @@ fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
 }
 
 fn callers(options: &Callers, matches: &ArgMatches) -> Result<String> {
-    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let shown = shown(&options.input, &options.samples, &options.stacks, matches)?;
     let func = find_function(&shown.profile, &shown.labels, &options.function)?;
     let found = stats::neighbors(&shown.view, &shown.tree, func);
     if found.total == 0.0 {
@@ -294,7 +300,7 @@ fn callers(options: &Callers, matches: &ArgMatches) -> Result<String> {
     }
     let mut out = warnings(&shown.profile);
     let weight = |weight| weight_text(weight, shown.profile.unit);
-    writeln!(out, "{}\n", summary(&shown))?;
+    writeln!(out, "{}\n", shown.summary())?;
     writeln!(out, "{:>10} {:>6}  Function", capital(unit_name(shown.profile.unit)), "%")?;
     let mut row = |part: f64, indent: &str, name: &str| {
         let percent = 100.0 * part / found.total;
@@ -330,7 +336,7 @@ fn duration(profile: &Profile, marker: &Marker) -> f64 {
 
 fn markers(options: &Markers) -> Result<String> {
     let profile = open(&options.input)?;
-    let selection = Selection::new(&profile, &options.samples)?;
+    let selection = select(&profile, &options.samples)?;
     if !profile.records_markers && profile.markers.is_empty() {
         bail!("this profile has no markers, as its format or profiler doesn't record them");
     }
@@ -356,7 +362,7 @@ fn markers(options: &Markers) -> Result<String> {
     value["shown"] = json_selection(&profile, &selection);
     value["shown"]["markers"] = json!(shown.len());
     let mut out = warnings(&profile);
-    let selected = selection_text(&profile, &selection);
+    let selected = selection.text(&profile);
     writeln!(out, "{}, {selected}\n", count_text(shown.len(), "marker"))?;
     let left;
     if options.list {

@@ -17,3 +17,4 @@ clap = { version = "4", features = ["derive"] }
 formats = { path = "../formats" }
 model = { path = "../model" }
 serde_json = "1"
+tui = { path = "../tui" }

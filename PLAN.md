@@ -25,7 +25,7 @@ It shows profiles that other programs record. It does not record them.
   name. `vprof` is a Python profiler. `viprof`, `profscope`, `callscope`,
   `proflens` and `profview` were unused on crates.io, npm and PyPI on
   2026-12-20. Until we choose, crates have generic names (`model`, `formats`,
-  `cli`, `gui`), and the command is `prof`.
+  `cli`, `tui`, `gui`), and the command is `prof`.
 - **License.** GPL-3.0-or-later for now, as eprof. Code translated from the
   Firefox Profiler stays under MPL-2.0, which is compatible.
 
@@ -55,6 +55,7 @@ name.
     PROG tree FILE --inverted --thread main --range 1.2s,3s
     PROG callers FILE malloc --drop gc --json
     PROG markers FILE --min-duration 10ms
+    PROG tui FILE                          # takes the same filters
     PROG diff OLD NEW                      # later
 
 - JSON output has a version.
@@ -123,6 +124,16 @@ pinned, and code that uses it stays in the `gui` crate.
    tried.
 3. **TUI.** Call tree, function list and menus, then flame graph, timeline,
    stack chart and markers.
+
+   Done on 2026-12-20: `PROG tui FILE`, with the call tree, inverted or not,
+   function list, callers and callees, transforms, filter, search, threads and
+   menus. What it shows (`State`) and the table of commands are in the `model`
+   crate, for the GUI to share.
+
+   With 1,000,000 samples in stacks of up to 60 frames, a transform takes half
+   a second, and the rest 0.2 s or less. With stacks of about 1,200 frames, a
+   transform takes 5 s. Most could be applied to each stack from the result
+   for its prefix, as views without transforms are, instead of to whole stacks.
 4. **GUI.** The views above, over the core that the TUI proved.
 5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,
    source and assembly; opening a profile in the Firefox Profiler's web page.

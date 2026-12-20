@@ -73,6 +73,11 @@ impl InvertedTree {
         self.nodes[node as usize].total
     }
 
+    /// Whether something called `node`.
+    pub fn has_children(&self, view: &View, node: InvertedId) -> bool {
+        self.nodes[node as usize].calls.iter().any(|&(id, _)| view.nodes.get(id).prefix.is_some())
+    }
+
     /// The callers of `node`, or the roots, by decreasing total.
     pub fn children(&mut self, view: &View, node: Option<InvertedId>) -> Range<InvertedId> {
         let Some(node) = node.map(|node| node as usize) else { return self.roots.clone() };

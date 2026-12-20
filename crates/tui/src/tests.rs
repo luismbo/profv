@@ -1,0 +1,287 @@
+use crate::app::App;
+use model::state::{Selection, State};
+use model::view::ViewOptions;
+use model::{Frame, Func, FuncId, Profile, Thread};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+/// Show threads of stacks, whose functions are separated by semicolons.
+fn app(threads: &[(&str, &[&str])]) -> App {
+    let mut p = Profile { group_label: "library".into(), ..Profile::default() };
+    for (name, stacks) in threads {
+        let mut thread = Thread { name: (*name).into(), ..Thread::default() };
+        for stack in *stacks {
+            let mut id = None;
+            for name in stack.split(';') {
+                let known = p.funcs.iter().position(|f| f.name == name);
+                let func = known.unwrap_or_else(|| {
+                    let group = name.starts_with("lib").then(|| "libx".to_owned());
+                    p.funcs.push(Func { name: name.into(), group, ..Func::default() });
+                    let func = (p.funcs.len() - 1) as FuncId;
+                    p.frames.push(Frame { func, ..Frame::default() });
+                    func as usize
+                });
+                id = Some(p.stacks.intern(id, func as u32));
+            }
+            thread.stacks.push(id);
+        }
+        p.threads.push(thread);
+    }
+    let selection = Selection::all(&p);
+    App::new(State::new(p, selection, ViewOptions::default()))
+}
+
+fn example() -> App {
+    app(&[
+        ("main", &["main;parse;read", "main;parse;read", "main;parse;alloc", "main;alloc"]),
+        ("worker", &["run;libwait", "run;libwait;libpoll"]),
+    ])
+}
+
+fn press(app: &mut App, keys: &str) {
+    keys.split(' ').for_each(|key| app.key(key));
+}
+
+fn screen_of(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let line = |y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    (0..height).map(|y| line(y).trim_end().to_owned()).collect()
+}
+
+fn screen(app: &mut App) -> Vec<String> {
+    screen_of(app, 100, 30)
+}
+
+/// The names in the rows of the view, with their indentation, and a star
+/// after the selected one.
+fn names(app: &mut App) -> Vec<String> {
+    let lines = screen(app);
+    let column = lines.iter().position(|l| l.contains("Function") && l.contains('%')).unwrap();
+    let start = lines[column].chars().position(|c| c == 'F').unwrap() - 2;
+    let (cursor, count) = app.cursor();
+    let selected = cursor.selected;
+    let rows = lines[column + 1..].iter().take(count).enumerate();
+    rows.map(|(i, line)| {
+        let name: String = line.chars().skip(start).collect();
+        format!("{}{}", name.trim_end(), if i == selected { " *" } else { "" })
+    })
+    .collect()
+}
+
+#[test]
+fn call_tree() {
+    let mut app = example();
+    let lines = screen(&mut app);
+    assert_eq!(lines[0], " Call tree: 6 samples, all 2 threads");
+    assert_eq!(lines[1], "     Total      %       Self   Function");
+    assert_eq!(lines[2], "         4  66.7%          - ▾ main");
+    assert_eq!(lines[4], "         2  33.3%          2       read");
+    let hot = ["▾ main *", "  ▾ parse", "      read", "      alloc", "    alloc", "▸ run"];
+    assert_eq!(names(&mut app), hot);
+    press(&mut app, "TAB");
+    assert_eq!(names(&mut app), ["▸ main *", "▸ run"]);
+    press(&mut app, "<right> <right>");
+    assert_eq!(names(&mut app)[1], "  ▾ parse *");
+    press(&mut app, "<left> <left>");
+    assert_eq!(names(&mut app)[..2], ["▾ main *", "  ▸ parse"]);
+    press(&mut app, "> *");
+    assert_eq!(names(&mut app)[3..], ["▾ run *", "  ▾ libwait", "      libpoll"]);
+    // Collapsed, then hot, then all. The selected one stays.
+    press(&mut app, "n n S-TAB");
+    assert_eq!(names(&mut app), ["▸ main", "▸ run *"]);
+    press(&mut app, "S-TAB");
+    assert_eq!(names(&mut app).len(), 8);
+}
+
+#[test]
+fn inverted_tree() {
+    let mut app = example();
+    press(&mut app, "n n n i");
+    assert!(screen(&mut app)[0].starts_with(" Inverted call tree"));
+    let roots = names(&mut app);
+    assert_eq!(roots.len(), 4);
+    assert!(roots.contains(&"▸ alloc *".to_owned()), "{roots:?}");
+    press(&mut app, "*");
+    let all = names(&mut app);
+    assert!(all.contains(&"  ▾ parse".to_owned()) && all.contains(&"      main".to_owned()));
+    // Focusing on parse's calls to alloc leaves one sample.
+    let parse = all.iter().position(|name| name == "  ▾ parse").unwrap();
+    app.tree.cursor.selected = parse;
+    press(&mut app, "F");
+    assert_eq!(app.state.tree.weight, 1.0);
+    assert_eq!(names(&mut app)[0], "▾ parse *");
+    press(&mut app, "M");
+    assert!(app.message.contains("inverted"));
+}
+
+#[test]
+fn transforms_keep_the_place() {
+    let mut app = example();
+    let before = names(&mut app);
+    press(&mut app, "n f");
+    assert_eq!(names(&mut app), ["▾ parse *", "    read", "    alloc"]);
+    assert_eq!(screen(&mut app)[1], " › focus parse");
+    press(&mut app, "n d");
+    assert_eq!(names(&mut app), ["▾ parse *", "    alloc"]);
+    assert_eq!(screen(&mut app)[1], " › focus parse › drop read");
+    press(&mut app, "DEL");
+    assert_eq!(names(&mut app), ["▾ parse", "    read *", "    alloc"]);
+    press(&mut app, "DEL p");
+    assert_eq!(names(&mut app), before);
+    press(&mut app, "DEL");
+    assert!(app.message.contains("no transforms"));
+    // The merged one's caller is selected.
+    press(&mut app, "n m");
+    assert_eq!(names(&mut app)[0], "▾ main *");
+    // Go back to the start, from several.
+    press(&mut app, "d d");
+    assert_eq!(app.state.tree.weight, 0.0);
+    assert!(app.message.contains("No samples are left"));
+    assert!(screen(&mut app).iter().any(|line| line.contains("Nothing to show")));
+    press(&mut app, "f");
+    assert!(app.message.contains("no function"));
+    press(&mut app, "B");
+    assert!(screen(&mut app).iter().any(|line| line.trim() == "drop main"));
+    press(&mut app, "n o SPC t r a n s RET");
+    assert!(app.state.transforms().is_empty());
+    assert_eq!(app.state.tree.weight, 6.0);
+}
+
+#[test]
+fn groups_collapse() {
+    let mut app = example();
+    press(&mut app, "C");
+    assert!(app.message.contains("main has no library"));
+    press(&mut app, "> * n C");
+    assert_eq!(names(&mut app)[5..], ["▾ run", "    libx *"]);
+    assert_eq!(screen(&mut app)[1], " › group libx");
+}
+
+#[test]
+fn function_list_and_callers() {
+    let mut app = example();
+    press(&mut app, "3");
+    let lines = screen(&mut app);
+    assert_eq!(lines[1], "     ▾Self      %      Total      %  Function");
+    assert!(names(&mut app).iter().any(|name| name.ends_with("main *")));
+    press(&mut app, "O <");
+    assert_eq!(names(&mut app)[0], "  main *");
+    app.functions.select(app.state.labels.iter().position(|l| l == "alloc").map(|i| i as u32));
+    press(&mut app, "RET");
+    let lines = screen(&mut app);
+    assert!(lines[0].starts_with(" Callers and callees"));
+    let body: Vec<_> =
+        lines[2..5].iter().map(|l| l.split_whitespace().collect::<Vec<_>>()).collect();
+    assert_eq!(body[2], ["2", "100.0%", "alloc"]);
+    assert!(body.contains(&vec!["1", "50.0%", "caller", "parse"]), "{body:?}");
+    // Go to a caller, and back.
+    press(&mut app, "p");
+    let caller = app.selected();
+    press(&mut app, "RET");
+    assert_eq!(app.callers.as_ref().map(|c| c.func), caller);
+    press(&mut app, "u");
+    assert_eq!(app.state.label(app.callers.as_ref().unwrap().func), "alloc");
+    // Dropping it leaves nothing to show there.
+    press(&mut app, "d");
+    assert!(app.callers.is_none() && app.message.contains("alloc has no samples"));
+    assert!(screen(&mut app)[0].starts_with(" Function list"));
+    press(&mut app, "RET q");
+    assert!(!app.quit);
+    press(&mut app, "q");
+    assert!(app.quit);
+}
+
+#[test]
+fn filter_and_search() {
+    let mut app = example();
+    press(&mut app, "/ p o l l RET");
+    assert_eq!(names(&mut app), ["▸ run *"]);
+    assert_eq!(screen(&mut app)[1], "  filter: poll");
+    press(&mut app, "/ C-u RET < s P O L L , r e a d RET");
+    assert_eq!(app.state.filter(), None);
+    assert_eq!(app.message, "2 functions in 2 call nodes match");
+    assert!(names(&mut app).contains(&"      read *".to_owned()));
+    press(&mut app, "M-n");
+    assert_eq!(names(&mut app).last().unwrap(), "      libpoll *");
+    press(&mut app, "M-n");
+    assert!(app.message.contains("No match after"));
+    press(&mut app, "3");
+    assert_eq!(names(&mut app).len(), 2);
+    press(&mut app, "d < d");
+    assert_eq!(screen(&mut app)[3], " No function matches the search: s changes it");
+    // Cancelling changes nothing.
+    press(&mut app, "s x ESC");
+    assert_eq!(app.search.as_deref(), Some("POLL,read"));
+}
+
+#[test]
+fn threads() {
+    let mut app = example();
+    press(&mut app, "T");
+    let lines = screen(&mut app);
+    assert!(lines.iter().any(|line| line.trim() == "worker  2"), "{lines:?}");
+    press(&mut app, "w o r k RET");
+    assert_eq!(screen(&mut app)[0], " Call tree: 2 of 6 samples, thread \"worker\"");
+    press(&mut app, "T <up> <up> <up> RET");
+    assert_eq!(app.state.tree.weight, 6.0);
+    press(&mut app, "T z RET");
+    assert_eq!(app.message, "Nothing matches");
+}
+
+#[test]
+fn menus() {
+    let mut app = example();
+    press(&mut app, "?");
+    let text = screen(&mut app).join("\n");
+    for expected in ["1 call tree", "i       inverted [off]", "DEL undo transform", "q       quit"]
+    {
+        assert!(text.contains(expected), "{expected:?} in\n{text}");
+    }
+    assert!(!text.contains("sort by next column"));
+    press(&mut app, "x");
+    let text = screen(&mut app).join("\n");
+    assert!(text.contains("Transform main") && text.contains("d drop samples with function"));
+    press(&mut app, "Z");
+    assert!(screen(&mut app).join("\n").contains("Z is not in this menu"));
+    press(&mut app, "f");
+    assert!(app.panel.is_none());
+    assert_eq!(app.state.transforms().len(), 1);
+}
+
+#[test]
+fn deep_trees_shift_and_small_screens_work() {
+    let deep = (0..60).map(|i| format!("f{i}")).collect::<Vec<_>>().join(";");
+    let mut app = app(&[("main", &[&deep])]);
+    press(&mut app, ">");
+    let lines = screen(&mut app);
+    let last = lines.iter().rfind(|line| line.contains("f59")).unwrap();
+    assert!(last.contains("  f59"), "{last:?}");
+    assert!(lines.iter().any(|line| line.contains('‹')));
+    for (width, height) in [(1, 1), (5, 3), (30, 5), (80, 8)] {
+        for keys in ["?", "ESC T", "ESC /", "ESC x", "ESC 3", "RET", "q 1"] {
+            press(&mut app, keys);
+            screen_of(&mut app, width, height);
+        }
+    }
+}
+
+#[test]
+fn mouse() {
+    let mut app = example();
+    screen(&mut app);
+    let click = |row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 40,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(click(3));
+    assert_eq!(names(&mut app)[1], "  ▾ parse *");
+    app.mouse(click(3));
+    assert_eq!(names(&mut app)[1], "  ▸ parse *");
+    app.mouse(click(25));
+    assert_eq!(names(&mut app)[1], "  ▸ parse *");
+}
