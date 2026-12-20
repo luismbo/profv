@@ -164,7 +164,7 @@ pinned, and code that uses it stays in the `gui` crate.
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph
    of the thread again. Hovering the flame graph, the stack chart or the marker
-   chart (50,000 markers) takes 17 ms, zooming the stack chart 21 ms, and
+   chart (50,000 markers), or the stack chart with markers above, takes 17 ms, zooming the stack chart 21 ms, and
    selecting time with the flame graph shown 27 ms. Moving in the function
    list takes 33 ms, mostly to draw again which samples of the timeline have
    the function: that is slow without a time selection, in the tree too. The

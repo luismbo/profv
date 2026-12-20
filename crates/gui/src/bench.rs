@@ -30,9 +30,10 @@ enum Step {
     /// Which draws the callers and callees of each function.
     MoveInFunctionList,
     HoverMarkerChart,
+    HoverStackChartWithMarkers,
 }
 
-const STEPS: [Step; 9] = [
+const STEPS: [Step; 10] = [
     Step::Hover,
     Step::SelectTime,
     Step::MoveInTree,
@@ -42,6 +43,7 @@ const STEPS: [Step; 9] = [
     Step::ZoomStackChart,
     Step::MoveInFunctionList,
     Step::HoverMarkerChart,
+    Step::HoverStackChartWithMarkers,
 ];
 
 impl Step {
@@ -56,6 +58,8 @@ impl Step {
             Step::HoverStackChart => Some("4"),
             Step::MoveInFunctionList => Some("3"),
             Step::HoverMarkerChart => Some("5"),
+            // Keys one after another.
+            Step::HoverStackChartWithMarkers => Some("4 e"),
             _ => None,
         }
     }
@@ -102,7 +106,9 @@ impl Bench {
             && let Some(key) = step.key()
         {
             window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
-            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            for key in key.split(' ') {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            }
         }
         if self.frame == 0 && step.selects_time() {
             let down = MouseDownEvent {
@@ -121,7 +127,10 @@ impl Bench {
                 let moved = MouseMoveEvent { position: at, pressed_button, modifiers };
                 window.dispatch_event(moved.to_platform_input(), cx);
             }
-            Step::HoverFlameGraph | Step::HoverStackChart | Step::HoverMarkerChart => {
+            Step::HoverFlameGraph
+            | Step::HoverStackChart
+            | Step::HoverMarkerChart
+            | Step::HoverStackChartWithMarkers => {
                 let height = window.viewport_size().height;
                 let y = height * (0.9 - 0.3 * (phase * 5.0).sin().abs() as f32);
                 let position = point(at.x, y);

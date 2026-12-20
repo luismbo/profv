@@ -32,6 +32,11 @@ type ColumnsKey = (u64, usize, Range<f64>, usize);
 /// The columns of each box shown, and its index in the row.
 type Columns = Vec<(Range<usize>, usize)>;
 
+/// What the place of markers above the stack chart depends on: their lanes,
+/// the time from side to side, the pixels of the screen and of the window,
+/// the marker selected and how far it is scrolled.
+type MarkersKey = (usize, (f64, f64), usize, Bounds<Pixels>, Option<usize>, f32);
+
 pub struct Graphs {
     pub flame: FlameGraph,
     pub stack: StackChart,
@@ -53,6 +58,10 @@ pub struct Graphs {
     marker_lanes_of: Option<(Selection, usize)>,
     marker_spots: Spots,
     marker_thin: Vec<Bounds<Pixels>>,
+    /// The names to write on markers, as they fit.
+    marker_names: Vec<(usize, Point<Pixels>, SharedString)>,
+    /// What the place of markers depends on.
+    markers_key: Option<MarkersKey>,
     /// The marker clicked in the stack chart.
     pub marker: Option<usize>,
 }
@@ -98,6 +107,8 @@ impl Graphs {
             marker_lanes_of: None,
             marker_spots: Vec::new(),
             marker_thin: Vec::new(),
+            marker_names: Vec::new(),
+            markers_key: None,
             marker: None,
         }
     }
@@ -465,7 +476,7 @@ impl Viewer {
     }
 
     /// Find what to draw at `bounds`.
-    fn layout_graph(&mut self, bounds: Bounds<Pixels>, scale: f32) -> Vec<Drawn> {
+    fn layout_graph(&mut self, bounds: Bounds<Pixels>, scale: f32, window: &Window) -> Vec<Drawn> {
         self.graphs.bounds = bounds;
         self.graphs.scale = scale;
         let tab = self.tab;
@@ -517,8 +528,15 @@ impl Viewer {
             (share * width as f64).clamp(0.0, width as f64).round() as usize
         };
         let limits = column(limits.start)..column(limits.end);
-        self.graphs.marker_spots.clear();
-        if self.graphs.stack.markers {
+        let lanes = Rc::as_ptr(&self.graphs.marker_lanes) as usize;
+        let scrolled = self.graphs.stack_scrolled;
+        let key = (lanes, (range.start, range.end), width, bounds, self.graphs.marker, scrolled);
+        let changed = self.graphs.markers_key.as_ref() != Some(&key);
+        if !self.graphs.stack.markers {
+            self.graphs.marker_spots.clear();
+            self.graphs.markers_key = None;
+        } else if changed {
+            self.graphs.markers_key = Some(key);
             let mut spots = Vec::new();
             let lanes = self.graphs.marker_lanes.clone();
             for (i, lane) in lanes.iter().enumerate() {
@@ -531,6 +549,13 @@ impl Viewer {
                 }
             }
             self.graphs.marker_thin = merge_thin(&spots);
+            let plot = self.graphs.plot();
+            let font = window.text_style().font();
+            let names = names_of(&self.state.profile, &spots, &plot, true);
+            let names = names.into_iter().filter_map(|(marker, origin, width, text)| {
+                Some((marker, origin, fitted(&text, width, &font, window)?))
+            });
+            self.graphs.marker_names = names.collect();
             self.graphs.marker_spots = spots;
         }
         for depth in depths {
@@ -597,7 +622,7 @@ impl Viewer {
                 canvas(
                     move |bounds, window, cx| {
                         let scale = window.scale_factor();
-                        viewer.update(cx, |this, _| this.layout_graph(bounds, scale))
+                        viewer.update(cx, |this, _| this.layout_graph(bounds, scale, window))
                     },
                     move |bounds, drawn, window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -655,16 +680,12 @@ impl Viewer {
         let line = area(graphs.bounds.left(), bottom - px(1.0), graphs.bounds.size.width, px(1.0));
         window.paint_quad(fill(line, theme.border));
         let highlighted = [graphs.marker, self.hovered_stack_marker()];
-        let font = window.text_style().font();
         window.with_content_mask(Some(ContentMask { bounds: plot }), |window| {
             paint_spots(&graphs.marker_spots, &graphs.marker_thin, highlighted, theme, window);
         });
-        let profile = &self.state.profile;
-        let names = names_of(profile, &graphs.marker_spots, &plot, true);
-        let names = names.into_iter().filter_map(|(marker, origin, width, text)| {
-            let text = fitted(&text, width, &font, window)?;
-            let color = colors(theme, highlighted.contains(&Some(marker))).2;
-            Some(Text { text, origin, color })
+        let names = graphs.marker_names.iter().map(|(marker, origin, text)| {
+            let color = colors(theme, highlighted.contains(&Some(*marker))).2;
+            Text { text: text.clone(), origin: *origin, color }
         });
         names.collect()
     }
