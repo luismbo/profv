@@ -514,6 +514,10 @@ fn thread_names(threads: &[&Part]) -> Vec<String> {
             let name = thread.name.as_deref().unwrap_or("?");
             match thread.process_name.as_deref().filter(|process| !process.is_empty()) {
                 _ if !many => name.to_owned(),
+                // It already says which one it is, as ours from perf do.
+                _ if id_text(&thread.tid).is_some_and(|id| name.ends_with(&format!(" {id}"))) => {
+                    name.to_owned()
+                }
                 Some(process) => format!("{name} ({process} {pid})"),
                 None => format!("{name} ({pid})"),
             }

@@ -232,6 +232,16 @@ impl Markers {
     }
 }
 
+/// What to call `marker`: its name and details, or if only one is needed, the
+/// details, as its name is nearby.
+pub fn text(marker: &Marker, with_name: bool) -> String {
+    match &marker.details {
+        Some(details) if with_name => format!("{}: {details}", marker.name),
+        Some(details) => details.clone(),
+        None => marker.name.clone(),
+    }
+}
+
 /// The color of a marker's box, of the 256 that terminals have.
 pub fn color(kind: MarkerKind) -> u8 {
     match kind {

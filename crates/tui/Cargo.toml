@@ -8,5 +8,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+formats = { path = "../formats" }
 model = { path = "../model" }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

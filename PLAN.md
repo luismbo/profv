@@ -58,6 +58,8 @@ name.
     PROG tree FILE --inverted --thread main --range 1.2s,3s
     PROG callers FILE malloc --drop gc --json
     PROG markers FILE --min-duration 10ms
+    PROG export FILE profile.json          # for the Firefox Profiler
+    PROG export FILE x.folded --thread main
     PROG tui FILE                          # takes the same filters
     PROG diff OLD NEW                      # later
 
@@ -130,9 +132,10 @@ pinned, and code that uses it stays in the `gui` crate.
 
    Done on 2026-12-20: `PROG tui FILE`, with the call tree, inverted or not,
    flame graph, stack chart, timeline with selection of time, function list,
-   marker chart and table, callers and callees, transforms, filter, search, threads and
-   menus. What it shows (`State`) and the table of commands are in the `model`
-   crate, for the GUI to share.
+   marker chart and table, callers and callees as a list or flame graphs,
+   transforms, filter, search, threads, descriptions, source (in `$EDITOR`),
+   copying names, export and menus. What it shows (`State`) and the table of
+   commands are in the `model` crate, for the GUI to share.
 
    With 1,000,000 samples in stacks of up to 60 frames, a transform takes half
    a second, and the rest 0.2 s or less. With stacks of about 1,200 frames, a

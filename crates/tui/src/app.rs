@@ -3,7 +3,9 @@
 use crate::flame::{FlameGraph, Position};
 use crate::keys::typed;
 use crate::markers::{self, Markers};
+use crate::sandwich::Sandwich;
 use crate::stack::StackChart;
+use crate::system::Request;
 use crate::tables::{Callers, Choose, Cursor, FunctionList, Picker};
 use crate::timeline::Timeline;
 use crate::tree::{Snapshot, TreeView};
@@ -14,11 +16,16 @@ use model::view::{Transform, matches};
 use model::{FuncId, NodeId};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Ask {
     Filter,
     Search,
+    /// The file to export to.
+    Export,
+    /// Whether to replace that file.
+    Overwrite,
 }
 
 /// What takes the keys instead of the view, at the bottom of the screen.
@@ -26,6 +33,7 @@ pub enum Panel {
     Menu { title: String, groups: &'static [Group] },
     Prompt { ask: Ask, text: String },
     Picker(Picker),
+    Description(FuncId),
 }
 
 /// What the views showed, to go back to it.
@@ -44,6 +52,8 @@ pub struct App {
     pub callers: Option<Callers>,
     /// The view to go back to from the callers.
     before_callers: Place,
+    /// Whether callers and callees are flame graphs.
+    pub side_graphs: bool,
     pub stack: StackChart,
     pub markers: Markers,
     pub timeline: Timeline,
@@ -55,6 +65,10 @@ pub struct App {
     /// Whether each function matches the search.
     pub matching: Vec<bool>,
     pub message: String,
+    /// What to ask of other programs.
+    pub request: Option<Request>,
+    /// The last file asked for to export to.
+    pub export: String,
     /// What there was before each transform, if it was shown.
     history: Vec<Option<Shown>>,
     /// Where the rows of the view were drawn.
@@ -79,6 +93,7 @@ impl App {
             place: Place::CallTree,
             callers: None,
             before_callers: Place::CallTree,
+            side_graphs: false,
             stack: StackChart::new(),
             markers: Markers::new(&state),
             timeline: Timeline::new(&state),
@@ -87,6 +102,8 @@ impl App {
             search: None,
             matching: Vec::new(),
             message,
+            request: None,
+            export: "profile.json".into(),
             history,
             body: Rect::default(),
             margin: 0,
@@ -123,6 +140,12 @@ impl App {
             (Place::MarkerTable, _) => (&mut self.markers.cursor, self.markers.rows.len()),
             _ => (&mut self.tree.cursor, self.tree.rows.len()),
         }
+    }
+
+    /// The flame graphs of callers and callees, if they are shown.
+    pub fn graphs(&mut self) -> Option<&mut Sandwich> {
+        let callers = self.callers.as_mut().filter(|_| self.place == Place::Callers)?;
+        callers.graphs.as_mut()
     }
 
     /// The thread of the stack chart: the one selected, or else the busiest.
@@ -173,6 +196,12 @@ impl App {
                 }
             }
             Some(_) if matches!(key, "ESC" | "C-g" | "C-c") => {}
+            Some(Panel::Description(_)) => {
+                // Any other command is for the view.
+                if !matches!(key, "RET" | "q" | "=") {
+                    self.key(key);
+                }
+            }
             Some(Panel::Menu { title, groups }) => {
                 match commands::find(groups, self.focus(), key) {
                     Some(command) => self.run(command),
@@ -212,8 +241,12 @@ impl App {
     }
 
     pub fn mouse(&mut self, event: MouseEvent) {
-        if self.panel.is_some() {
-            return;
+        match self.panel {
+            Some(Panel::Description(_)) if matches!(event.kind, MouseEventKind::Down(_)) => {
+                self.panel = None;
+            }
+            Some(_) => return,
+            None => {}
         }
         let timeline = &mut self.timeline;
         let point = (event.column, event.row).into();
@@ -259,6 +292,12 @@ impl App {
                     }
                     return;
                 }
+                if let Some(graphs) = self.graphs() {
+                    if graphs.press(line, column) == Some(true) {
+                        self.key("RET");
+                    }
+                    return;
+                }
                 let (cursor, count) = self.cursor();
                 let row = cursor.top + line;
                 if row >= count {
@@ -298,6 +337,9 @@ impl App {
         if self.timeline.focused {
             self.timeline.go_to_row(by);
             return self.follow();
+        }
+        if let Some(graphs) = self.graphs() {
+            return graphs.go(by);
         }
         if self.place == Place::StackChart {
             self.stack.go_deeper(by);
@@ -365,7 +407,7 @@ impl App {
                 else {
                     return self.leave_callers();
                 };
-                self.callers = Callers::new(&self.state, func, history);
+                self.callers = Callers::new(&self.state, func, history, self.side_graphs);
             }
             Command::Timeline | Command::OtherView | Command::StackChart
                 if !self.state.profile.is_timed() =>
@@ -445,6 +487,43 @@ impl App {
                 }
             }
             Command::ShowThread => self.show_thread(),
+            Command::Describe => self.panel = self.need_function().map(Panel::Description),
+            Command::CopyName => {
+                let text = match (self.place, self.markers.selected()) {
+                    (Place::MarkerChart | Place::MarkerTable, Some(marker)) => {
+                        markers::text(&self.state.profile.markers[marker], true)
+                    }
+                    (Place::MarkerChart | Place::MarkerTable, None) => {
+                        self.message = "There is no marker here".into();
+                        return;
+                    }
+                    _ => {
+                        let Some(func) = self.need_function() else { return };
+                        self.state.profile.funcs[func as usize].name.clone()
+                    }
+                };
+                self.request = Some(Request::Copy(text));
+            }
+            Command::ViewSource => {
+                let Some(func) = self.need_function() else { return };
+                let func = &self.state.profile.funcs[func as usize];
+                match &func.file {
+                    None => self.message = format!("The profile has no file for {}", func.name),
+                    Some(file) if !Path::new(file).is_file() => {
+                        self.message = format!("There is no file {file} here");
+                    }
+                    Some(file) => {
+                        self.request = Some(Request::Edit { file: file.clone(), line: func.line });
+                    }
+                }
+            }
+            Command::Export => self.ask(Ask::Export, Some(self.export.clone())),
+            Command::SideGraphs => {
+                self.side_graphs = !self.side_graphs;
+                if let Some(Callers { func, history, .. }) = self.callers.take() {
+                    self.callers = Callers::new(&self.state, func, history, self.side_graphs);
+                }
+            }
             Command::Filter => self.ask(Ask::Filter, self.state.filter().map(str::to_owned)),
             Command::Search => self.ask(Ask::Search, self.search.clone()),
             Command::NextMatch | Command::PreviousMatch => {
@@ -549,6 +628,10 @@ impl App {
                         self.update_stack_chart();
                     }
                     Place::MarkerChart => self.markers.go_aside(forward),
+                    Place::Callers => match self.graphs() {
+                        Some(graphs) => graphs.go_aside(forward),
+                        None => self.go(if forward { 1 } else { -1 }),
+                    },
                     _ => {
                         self.flame.go_aside(&self.state, forward);
                     }
@@ -731,7 +814,7 @@ impl App {
             }
             None => self.before_callers = self.place,
         }
-        self.callers = Callers::new(&self.state, func, history);
+        self.callers = Callers::new(&self.state, func, history, self.side_graphs);
         self.place = Place::Callers;
     }
 
@@ -742,6 +825,19 @@ impl App {
     fn answer(&mut self, ask: Ask, text: &str) {
         let text = (!text.is_empty()).then(|| text.to_owned());
         match ask {
+            Ask::Export => {
+                let Some(text) = text else { return };
+                self.export = text;
+                let path = self.export_path();
+                if formats::format_of(&path).is_ok() && path.is_file() {
+                    return self.ask(Ask::Overwrite, None);
+                }
+                self.write(&path, false);
+            }
+            Ask::Overwrite => match text.as_deref() {
+                Some("y" | "yes") => self.write(&self.export_path(), true),
+                _ => self.message = "Nothing was written".into(),
+            },
             Ask::Filter => {
                 let shown = self.shown();
                 self.state.set_filter(text);
@@ -779,6 +875,20 @@ impl App {
                 }
             }
         }
+    }
+
+    fn export_path(&self) -> PathBuf {
+        match (self.export.strip_prefix("~/"), std::env::home_dir()) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(&self.export),
+        }
+    }
+
+    fn write(&mut self, path: &Path, overwrite: bool) {
+        self.message = match formats::write_file(path, &self.state, overwrite) {
+            Ok(message) => message,
+            Err(error) => format!("Not exported: {error:#}"),
+        };
     }
 
     /// Find which functions the search matches.
@@ -888,7 +998,7 @@ impl App {
         }
         if let Some(callers) = self.callers.take() {
             let func = callers.func;
-            self.callers = Callers::new(&self.state, func, callers.history);
+            self.callers = Callers::new(&self.state, func, callers.history, self.side_graphs);
             if self.callers.is_none() {
                 self.leave_callers();
                 self.message = format!("{} has no samples now", self.state.label(func));

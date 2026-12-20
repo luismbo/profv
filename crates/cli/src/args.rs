@@ -30,6 +30,8 @@ pub enum Command {
     Callers(Callers),
     /// Show what markers recorded, such as garbage collections
     Markers(Markers),
+    /// Write a profile for other programs, such as the Firefox Profiler
+    Export(Export),
     /// Explore a profile in the terminal
     Tui(Tui),
 }
@@ -151,6 +153,26 @@ pub struct Callers {
     /// Show this many callers and callees, or 0 for all
     #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
     pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct Export {
+    /// The profile, or - for the standard input
+    pub file: PathBuf,
+    /// The file to write. If it ends in .json, the whole profile in the
+    /// Firefox Profiler's format, or if it ends in .folded, the stacks that
+    /// the options choose, for flame graph tools. Both can end in .gz too
+    pub output: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
+    /// Replace the file if it exists
+    #[arg(long)]
+    pub force: bool,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
 }
 
 #[derive(Args)]

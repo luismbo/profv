@@ -127,6 +127,12 @@ impl View {
         View { nodes, of_stack, callees }
     }
 
+    /// A view of `nodes`, which are of no stack.
+    pub(crate) fn of_nodes(nodes: PathTable) -> Self {
+        let callees = Arc::new(Callees::new(&nodes));
+        View { nodes, of_stack: Vec::new(), callees }
+    }
+
     /// The nodes of stacks as they are, each from that of its prefix.
     fn plain(profile: &Profile) -> (PathTable, Vec<Option<NodeId>>) {
         let mut used = used_stacks(profile);

@@ -205,3 +205,23 @@ fn info() {
     let text = file.run("info").unwrap();
     assert!(text.contains("           3        3  main\n"), "{text}");
 }
+
+#[test]
+fn export() {
+    let file = eprof();
+    let output = |extension| {
+        let name = format!("{}{extension}", file.0.display());
+        File(PathBuf::from(name))
+    };
+    let (json, folded) = (output(".json"), output(".folded"));
+    let text = file.run(&format!("export {}", json.0.display())).unwrap();
+    assert!(text.starts_with("Wrote the whole profile to "), "{text}");
+    assert_eq!(json.json("report")["functions"], file.json("report")["functions"]);
+    let error = file.error(&format!("export {}", json.0.display()));
+    assert!(error.ends_with("already exists"), "{error}");
+    file.run(&format!("export {} --force", json.0.display())).unwrap();
+    let error = file.error(&format!("export {} --force --drop f", json.0.display()));
+    assert!(error.contains("whole profile"), "{error}");
+    file.run(&format!("export {} --drop f", folded.0.display())).unwrap();
+    assert_eq!(std::fs::read_to_string(&folded.0).unwrap(), "main;g 3\n");
+}

@@ -1,5 +1,6 @@
 //! Lists: of functions, of callers and callees, and of things to choose.
 
+use crate::sandwich::Sandwich;
 use model::FuncId;
 use model::state::State;
 use model::stats::{self, FuncStats};
@@ -105,11 +106,13 @@ pub struct Callers {
     pub cursor: Cursor,
     /// The functions shown before.
     pub history: Vec<FuncId>,
+    /// If they are shown as flame graphs.
+    pub graphs: Option<Sandwich>,
 }
 
 impl Callers {
-    /// Those of `func`, or `None` if it has no samples.
-    pub fn new(state: &State, func: FuncId, history: Vec<FuncId>) -> Option<Self> {
+    /// Those of `func`, as `graphs` or a list, or `None` if it has no samples.
+    pub fn new(state: &State, func: FuncId, history: Vec<FuncId>, graphs: bool) -> Option<Self> {
         let found = stats::neighbors(&state.view, &state.tree, func);
         if found.total == 0.0 {
             return None;
@@ -123,10 +126,14 @@ impl Callers {
         rows.push((Relation::This, Some(func), found.total));
         let callees = found.callees.into_iter();
         rows.extend(callees.map(|(f, weight)| (Relation::Callee, Some(f), weight)));
-        Some(Callers { func, total: found.total, rows, cursor, history })
+        let graphs = graphs.then(|| Sandwich::new(state, func));
+        Some(Callers { func, total: found.total, rows, cursor, history, graphs })
     }
 
     pub fn selected(&self) -> Option<FuncId> {
+        if let Some(graphs) = &self.graphs {
+            return graphs.selected();
+        }
         self.rows.get(self.cursor.selected).and_then(|row| row.1)
     }
 }

@@ -72,9 +72,14 @@ impl CallTree {
                 }
             }
         }
+        Self::of_own(view, own, weight)
+    }
+
+    /// The tree of nodes where samples weighing `own`, `weight` in all, end.
+    pub(crate) fn of_own(view: &View, own: Vec<f64>, weight: f64) -> Self {
         // Prefixes come before the nodes that use them.
         let mut total = own.clone();
-        for id in (0..n).rev() {
+        for id in (0..own.len()).rev() {
             if total[id] != 0.0
                 && let Some(prefix) = view.nodes.get(id as NodeId).prefix
             {

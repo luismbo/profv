@@ -386,3 +386,30 @@ fn pauses_are_garbage_collections() {
     p.markers = vec![gc(0.5, 1.5), Marker { kind: MarkerKind::User, ..gc(2.0, 3.0) }];
     assert_eq!(pauses(&p, &(0.0..4.0), 4), [0.5, 0.5, 0.0, 0.0]);
 }
+
+#[test]
+fn callers_and_callees_merge() {
+    let p = letters(&[&["abc", "abc", "dbe", "b", "abcb", "ad"]]);
+    let view = plain(&p);
+    let tree = CallTree::new(&p, &view, &[0], None);
+    let b = p.funcs.iter().position(|f| f.name == "b").unwrap() as FuncId;
+    let text = |merged: &stats::Merged| -> Vec<String> {
+        let nodes = 0..merged.view.nodes.len();
+        let name = |f: u32| p.funcs[f as usize].name.as_str();
+        let mut lines: Vec<_> = nodes
+            .map(|id| {
+                let path: String =
+                    merged.view.nodes.items(id as u32).into_iter().map(name).collect();
+                format!("{path} {} {}", merged.tree.own[id], merged.tree.total[id])
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    // Recursive calls are part of the outermost one.
+    let callees = stats::merged_callees(&view, &tree, b);
+    assert_eq!(text(&callees), ["b 1 5", "bc 2 3", "bcb 1 1", "be 1 1"]);
+    let callers = stats::merged_callers(&view, &tree, b);
+    assert_eq!(text(&callers), ["b 1 5", "ba 3 3", "bd 1 1"]);
+    assert_eq!((callers.tree.weight, callees.tree.weight), (5.0, 5.0));
+}

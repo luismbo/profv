@@ -1,4 +1,4 @@
-//! Readers of the files that profilers write.
+//! Readers of the files that profilers write, and writers of some.
 //!
 //! Each reader looks at the contents, and returns `None` if they are in
 //! another format, or an error if they are in its own but wrong.
@@ -6,9 +6,13 @@
 mod builder;
 mod eprof;
 mod firefox;
+mod firefox_writer;
 mod folded;
 mod perf;
 mod sexp;
+mod write;
+
+pub use write::{Format, format_of, write_file};
 
 use anyhow::{Context, Result, bail};
 use model::Profile;

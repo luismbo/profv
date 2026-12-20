@@ -28,6 +28,11 @@ pub enum Command {
     ZoomTime,
     UndoTime,
     ShowThread,
+    Describe,
+    CopyName,
+    ViewSource,
+    Export,
+    SideGraphs,
     Filter,
     Search,
     NextMatch,
@@ -142,6 +147,16 @@ pub const MAIN_MENU: &[Group] = &[
             item(&["x"], "transform...", Command::TransformMenu),
             item(&["DEL"], "undo transform", Command::UndoTransform),
             item(&["B"], "undo several...", Command::UndoSeveral),
+            item(&["E"], "export...", Command::Export),
+        ],
+    },
+    Group {
+        title: "Selected",
+        place: Place::Anywhere,
+        items: &[
+            item(&["="], "describe function", Command::Describe),
+            item(&["v", "M-."], "view source", Command::ViewSource),
+            item(&["w"], "copy name", Command::CopyName),
         ],
     },
     Group {
@@ -189,6 +204,9 @@ pub const MAIN_MENU: &[Group] = &[
         items: &[
             item(&["RET", "SPC"], "those of this function", Command::ShowSelected),
             item(&["u", "l"], "go back", Command::Back),
+            item(&["|"], "as flame graphs", Command::SideGraphs),
+            item(&["<right>", "TAB"], "next box", Command::NextBox),
+            item(&["<left>", "S-TAB"], "previous box", Command::PreviousBox),
         ],
     },
     Group {

@@ -6,6 +6,7 @@ use crate::selection::{find_function, open, parse_time, select, shown};
 use anyhow::{Result, bail};
 use clap::ArgMatches;
 use model::inverted::InvertedTree;
+use model::state::Selection;
 use model::stats;
 use model::view::matches as matches_text;
 use model::{FuncId, Marker, Profile};
@@ -20,6 +21,19 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Tree(options) => tree(options, matches),
         Command::Callers(options) => callers(options, matches),
         Command::Markers(options) => markers(options),
+        Command::Export(options) => {
+            let input =
+                Input { file: options.file.clone(), event: options.event.clone(), json: false };
+            let format = formats::format_of(&options.output)?;
+            let shown = shown(&input, &options.samples, &options.stacks, matches)?;
+            let all = shown.transforms().is_empty()
+                && shown.filter().is_none()
+                && *shown.selection() == Selection::all(&shown.profile);
+            if format == formats::Format::Firefox && !all {
+                bail!("a .json file has the whole profile: only .folded can have part of it");
+            }
+            Ok(formats::write_file(&options.output, &shown, options.force)? + "\n")
+        }
         Command::Tui(options) => {
             let input =
                 Input { file: options.file.clone(), event: options.event.clone(), json: false };

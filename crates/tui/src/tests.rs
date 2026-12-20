@@ -1,4 +1,5 @@
 use crate::app::App;
+use crate::system::Request;
 use model::state::{Selection, State};
 use model::view::ViewOptions;
 use model::{Frame, Func, FuncId, Profile, Thread};
@@ -701,4 +702,113 @@ fn charts_fit_small_screens_and_clicks_select() {
     wide(&mut app);
     app.mouse(click(8 + 60, 7));
     assert_eq!(app.selected().map(|f| app.state.label(f)), Some("d"));
+}
+
+#[test]
+fn callers_and_callees_as_graphs() {
+    let mut app = app(&[(
+        "main",
+        &["main;parse;read;sys", "main;parse;read;sys", "main;parse;read", "main;load;read;copy"],
+    )]);
+    press(&mut app, "0 3");
+    let read = app.functions.rows.iter().position(|r| app.state.label(r.func) == "read").unwrap();
+    app.functions.cursor.selected = read;
+    press(&mut app, "RET |");
+    let lines = screen(&mut app);
+    assert_eq!(lines[1], " 4 100.0% of read  read");
+    assert_eq!(lines[2], format!("{:75}{}", "main", "main"));
+    assert_eq!(lines[3], format!("{:75}{}", "parse", "load"));
+    assert_eq!(lines[4], "read");
+    assert_eq!(lines[5], format!("{:50}{}", "sys", "copy"));
+    press(&mut app, "p");
+    assert_eq!(screen(&mut app)[1], " 3 75.0% of read  parse");
+    press(&mut app, "<right> p p");
+    assert_eq!(screen(&mut app)[1], " 1 25.0% of read  main");
+    press(&mut app, "n n n <right>");
+    assert_eq!(screen(&mut app)[1], " 1 25.0% of read  copy");
+    // From there to its own, and back.
+    press(&mut app, "RET");
+    assert_eq!(screen(&mut app)[1], " 1 100.0% of copy  copy");
+    press(&mut app, "u");
+    assert_eq!(screen(&mut app)[1], " 4 100.0% of read  read");
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(click(80, 3));
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("load"));
+    press(&mut app, "d");
+    assert_eq!(screen(&mut app).last().unwrap(), "");
+    assert_eq!(app.state.tree.weight, 3.0);
+    press(&mut app, "|");
+    assert!(names(&mut app).iter().any(|name| name.trim() == "read *"), "{:?}", names(&mut app));
+    press(&mut app, "|");
+    for (width, height) in [(1, 1), (5, 4), (30, 6), (200, 50)] {
+        for key in ["p", "p", "<left>", "n", ">", "<"] {
+            press(&mut app, key);
+            screen_of(&mut app, width, height);
+        }
+    }
+}
+
+#[test]
+fn describe_copy_and_view_source() {
+    let mut app = example();
+    let func = app.selected().unwrap() as usize;
+    press(&mut app, "v");
+    assert!(app.message.contains("no file for main"));
+    app.state.profile.funcs[func].file = Some("/nowhere/x.c".into());
+    press(&mut app, "v");
+    assert_eq!(app.message, "There is no file /nowhere/x.c here");
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");
+    app.state.profile.funcs[func].file = Some(file.into());
+    app.state.profile.funcs[func].line = Some(7);
+    press(&mut app, "M-.");
+    assert_eq!(app.request.take(), Some(Request::Edit { file: file.into(), line: Some(7) }));
+    press(&mut app, "=");
+    let lines = screen(&mut app);
+    let has = |text: &str| lines.iter().any(|line| line == text);
+    assert!(has(" main"), "{lines:?}");
+    assert!(has(" Total:   4 samples, 66.7%"));
+    assert!(has(" Self:    0 samples, 0.0%"));
+    assert!(has(&format!(" Source:  {file}:7")));
+    assert!(has(" Callers: 100.0%  (nothing)"));
+    assert!(has(" Callees:  75.0%  parse"));
+    // Other keys close it, and do what they do.
+    press(&mut app, "w");
+    assert_eq!(app.request.take(), Some(Request::Copy("main".into())));
+    assert!(app.panel.is_none());
+    press(&mut app, "= q");
+    assert!(app.panel.is_none() && !app.quit);
+    let mut app = marked();
+    press(&mut app, "6 w");
+    assert_eq!(app.request.take(), Some(Request::Copy("load: x.txt".into())));
+}
+
+#[test]
+fn export() {
+    let directory = std::env::temp_dir().join(format!("prof-tui-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("x.folded");
+    let typed = |app: &mut App, text: &str| text.chars().for_each(|c| app.key(&c.to_string()));
+    let mut app = example();
+    press(&mut app, "E C-u");
+    typed(&mut app, path.to_str().unwrap());
+    press(&mut app, "RET");
+    assert!(app.message.starts_with("Wrote the stacks shown"), "{}", app.message);
+    let lines = || std::fs::read_to_string(&path).unwrap().lines().count();
+    assert_eq!(lines(), 5);
+    // The name is there again, and the file is safe.
+    press(&mut app, "f E RET n o RET");
+    assert_eq!((app.message.as_str(), lines()), ("Nothing was written", 5));
+    press(&mut app, "E RET y e s RET");
+    assert!(app.message.starts_with("Wrote"));
+    assert_eq!(lines(), 3);
+    press(&mut app, "E");
+    typed(&mut app, "x");
+    press(&mut app, "RET");
+    assert!(app.message.contains("must end in"), "{}", app.message);
+    std::fs::remove_dir_all(&directory).unwrap();
 }

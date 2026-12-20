@@ -2,7 +2,7 @@
 
 use crate::tree::CallTree;
 use crate::view::View;
-use crate::{FuncId, NodeId, Profile};
+use crate::{FuncId, NodeId, PathTable, Profile};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -108,4 +108,74 @@ fn sorted<K: Ord + Copy>(weights: HashMap<K, f64>) -> Vec<(K, f64)> {
         order => order,
     });
     list
+}
+
+/// Stacks from a function on, with all of its calls merged. The function is
+/// node 0.
+#[derive(Debug)]
+pub struct Merged {
+    pub view: View,
+    pub tree: CallTree,
+}
+
+impl Merged {
+    fn new(nodes: PathTable, mut own: Vec<f64>) -> Self {
+        own.resize(nodes.len(), 0.0);
+        let view = View::of_nodes(nodes);
+        let weight = own.iter().sum();
+        let tree = CallTree::of_own(&view, own, weight);
+        Merged { view, tree }
+    }
+}
+
+fn add(own: &mut Vec<f64>, node: NodeId, weight: f64) {
+    if own.len() <= node as usize {
+        own.resize(node as usize + 1, 0.0);
+    }
+    own[node as usize] += weight;
+}
+
+/// What `func` called, and what that did. As in `neighbors`, each sample
+/// counts once, for the outermost call.
+pub fn merged_callees(view: &View, tree: &CallTree, func: FuncId) -> Merged {
+    let mut nodes = PathTable::default();
+    nodes.intern(None, func);
+    let mut own = Vec::new();
+    // The merged node of each one that is the function, or below it.
+    let mut merged: Vec<Option<NodeId>> = vec![None; view.nodes.len()];
+    for id in 0..view.nodes.len() {
+        let node = view.nodes.get(id as NodeId);
+        let prefix = node.prefix.and_then(|prefix| merged[prefix as usize]);
+        if tree.total[id] == 0.0 || (prefix.is_none() && node.item != func) {
+            continue;
+        }
+        let new = nodes.intern(prefix, node.item);
+        merged[id] = Some(new);
+        add(&mut own, new, tree.own[id]);
+    }
+    Merged::new(nodes, own)
+}
+
+/// Who called `func`, and who called them.
+pub fn merged_callers(view: &View, tree: &CallTree, func: FuncId) -> Merged {
+    let mut nodes = PathTable::default();
+    nodes.intern(None, func);
+    let mut own = Vec::new();
+    let mut inside = vec![false; view.nodes.len()];
+    for id in 0..view.nodes.len() {
+        let node = view.nodes.get(id as NodeId);
+        let below = node.prefix.is_some_and(|prefix| inside[prefix as usize]);
+        inside[id] = below || node.item == func;
+        if below || node.item != func || tree.total[id] == 0.0 {
+            continue;
+        }
+        let mut last = 0;
+        let mut next = node.prefix;
+        while let Some(caller) = next.map(|caller| view.nodes.get(caller)) {
+            last = nodes.intern(Some(last), caller.item);
+            next = caller.prefix;
+        }
+        add(&mut own, last, tree.total[id]);
+    }
+    Merged::new(nodes, own)
 }

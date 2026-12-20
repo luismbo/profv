@@ -4,7 +4,9 @@
 use crate::tree::transformed_path;
 use model::layout::Chart;
 use model::state::State;
-use model::view::Transform;
+use model::stats::Merged;
+use model::tree::CallTree;
+use model::view::{Transform, View};
 use model::{FuncId, NodeId};
 use std::ops::Range;
 
@@ -36,7 +38,26 @@ impl Position {
     }
 }
 
-type View = (Option<NodeId>, Option<NodeId>);
+/// What a flame graph is of.
+#[derive(Clone, Copy)]
+pub struct Graph<'a> {
+    view: &'a View,
+    tree: &'a CallTree,
+}
+
+impl<'a> From<&'a State> for Graph<'a> {
+    fn from(state: &'a State) -> Self {
+        Graph { view: &state.view, tree: &state.tree }
+    }
+}
+
+impl<'a> From<&'a Merged> for Graph<'a> {
+    fn from(merged: &'a Merged) -> Self {
+        Graph { view: &merged.view, tree: &merged.tree }
+    }
+}
+
+type Zoom = (Option<NodeId>, Option<NodeId>);
 
 #[derive(Default)]
 pub struct FlameGraph {
@@ -44,8 +65,8 @@ pub struct FlameGraph {
     /// The node that takes up all the width.
     pub zoom: Option<NodeId>,
     /// What was zoomed into and selected, before and after going back.
-    back: Vec<View>,
-    forward: Vec<View>,
+    back: Vec<Zoom>,
+    forward: Vec<Zoom>,
     /// Whether outermost functions are at the bottom.
     pub flipped: bool,
     /// By depth.
@@ -81,7 +102,8 @@ impl FlameGraph {
     }
 
     /// Select `node`, and zoom out if it isn't in what is shown.
-    pub fn select(&mut self, state: &State, node: Option<NodeId>) {
+    pub fn select<'a>(&mut self, state: impl Into<Graph<'a>>, node: Option<NodeId>) {
+        let state = state.into();
         self.selected = node;
         if let (Some(zoom), Some(node)) = (self.zoom, node)
             && !is_caller(state, zoom, node)
@@ -109,7 +131,8 @@ impl FlameGraph {
 
     /// Zoom out to the nearest caller with more samples. Others would look the
     /// same.
-    pub fn zoom_out(&mut self, state: &State) -> bool {
+    pub fn zoom_out<'a>(&mut self, state: impl Into<Graph<'a>>) -> bool {
+        let state = state.into();
         let Some(zoom) = self.zoom else { return false };
         let total = |node: NodeId| state.tree.total[node as usize];
         let mut next = state.view.nodes.get(zoom).prefix;
@@ -150,14 +173,15 @@ impl FlameGraph {
     }
 
     /// Update the boxes, if needed, and select one that can be seen.
-    pub fn update(&mut self, state: &State) {
+    pub fn update<'a>(&mut self, state: impl Into<Graph<'a>>) {
+        let state = state.into();
         if std::mem::take(&mut self.stale) {
             let range = match self.zoom {
-                Some(node) => Chart::flame_span(&state.view, &state.tree, node),
+                Some(node) => Chart::flame_span(state.view, state.tree, node),
                 None => 0.0..state.tree.weight,
             };
             let least = (range.end - range.start) / self.width as f64 / 100.0;
-            let chart = Chart::flame_graph_in(&state.tree, least, &range);
+            let chart = Chart::flame_graph_in(state.tree, least, &range);
             self.rows = chart.rows.iter().map(|row| cells(row, &range, self.width)).collect();
             // Those below have only boxes that are too small.
             let empty = self.rows.iter().position(Vec::is_empty);
@@ -173,18 +197,21 @@ impl FlameGraph {
     }
 
     /// The depth of `node` and the index of its box there.
-    fn find(&self, state: &State, node: NodeId) -> Option<(usize, usize)> {
+    fn find<'a>(&self, state: impl Into<Graph<'a>>, node: NodeId) -> Option<(usize, usize)> {
+        let state = state.into();
         let depth = depth(state, node);
         let row = self.rows.get(depth)?;
         Some((depth, row.iter().position(|cell| cell.node == node)?))
     }
 
-    pub fn depth(&self, state: &State) -> usize {
+    pub fn depth<'a>(&self, state: impl Into<Graph<'a>>) -> usize {
+        let state = state.into();
         self.selected.map_or(0, |node| depth(state, node))
     }
 
     /// Go to the caller, or to the main callee, and return whether there is one.
-    pub fn go_deeper(&mut self, state: &State, deeper: bool) -> bool {
+    pub fn go_deeper<'a>(&mut self, state: impl Into<Graph<'a>>, deeper: bool) -> bool {
+        let state = state.into();
         self.update(state);
         let Some(selected) = self.selected else { return false };
         let next = if deeper {
@@ -210,7 +237,8 @@ impl FlameGraph {
     }
 
     /// Go to the next box in the same row, or the previous one.
-    pub fn go_aside(&mut self, state: &State, forward: bool) -> bool {
+    pub fn go_aside<'a>(&mut self, state: impl Into<Graph<'a>>, forward: bool) -> bool {
+        let state = state.into();
         self.update(state);
         let next = self.selected.and_then(|node| self.find(state, node)).and_then(|(row, i)| {
             let i = if forward { i + 1 } else { i.checked_sub(1)? };
@@ -223,7 +251,13 @@ impl FlameGraph {
 
     /// Go to the next box in `matching`, or the previous one, from the
     /// outermost functions to the innermost.
-    pub fn go_to_match(&mut self, state: &State, matching: &[bool], forward: bool) -> bool {
+    pub fn go_to_match<'a>(
+        &mut self,
+        state: impl Into<Graph<'a>>,
+        matching: &[bool],
+        forward: bool,
+    ) -> bool {
+        let state = state.into();
         self.update(state);
         let from = self.selected.and_then(|node| self.find(state, node));
         let boxes = self.rows.iter().enumerate().flat_map(|(depth, row)| {
@@ -238,7 +272,8 @@ impl FlameGraph {
     }
 
     /// Scroll as needed to show the selected box in `height` lines.
-    pub fn scroll(&mut self, state: &State, height: usize) {
+    pub fn scroll<'a>(&mut self, state: impl Into<Graph<'a>>, height: usize) {
+        let state = state.into();
         let depth = self.depth(state);
         let last = self.rows.len().saturating_sub(height);
         let least = (depth + 1).saturating_sub(height);
@@ -257,13 +292,13 @@ impl FlameGraph {
     }
 }
 
-fn depth(state: &State, node: NodeId) -> usize {
+fn depth(state: Graph, node: NodeId) -> usize {
     let prefixes = std::iter::successors(Some(node), |&node| state.view.nodes.get(node).prefix);
     prefixes.count() - 1
 }
 
 /// Whether `node` is `caller` or below it.
-fn is_caller(state: &State, caller: NodeId, node: NodeId) -> bool {
+fn is_caller(state: Graph, caller: NodeId, node: NodeId) -> bool {
     std::iter::successors(Some(node), |&node| state.view.nodes.get(node).prefix)
         .any(|node| node == caller)
 }

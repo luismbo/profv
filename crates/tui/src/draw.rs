@@ -2,12 +2,14 @@
 
 use crate::app::{App, Ask, Panel};
 use crate::markers::{self, Lane};
-use crate::tables::{Cursor, Picker, Relation, Sort};
+use crate::sandwich::Sandwich;
+use crate::tables::{Callers, Cursor, Picker, Relation, Sort};
 use crate::timeline::ticks;
 use model::commands::{Command, Group, Place};
 use model::layout::activity;
-use model::text::{count_text, time_text};
-use model::{FuncId, Kind, Marker, NodeId, Profile};
+use model::stats::neighbors;
+use model::text::{count_text, time_text, unit_name};
+use model::{FuncId, Kind, Marker, Profile};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -62,6 +64,8 @@ impl App {
             self.flame.set_width(body.width as usize);
             self.flame.update(&self.state);
             self.flame.scroll(&self.state, body.height as usize);
+        } else if let Some(graphs) = self.graphs() {
+            graphs.set_size(body.width as usize, body.height as usize);
         } else {
             let (cursor, count) = self.cursor();
             cursor.scroll(count, body.height as usize);
@@ -324,25 +328,24 @@ impl App {
                 0,
                 cells.map(|cell| {
                     let selected = Some(cell.node) == self.flame.selected;
-                    (cell.start..cell.end, cell.node, cell.several, selected)
+                    (cell.start..cell.end, state.view.func(cell.node), cell.several, selected)
                 }),
             )
         });
         (details, lines.collect())
     }
 
-    /// A row of boxes after `margin`, from the columns and call node of each,
+    /// A row of boxes after `margin`, from the columns and function of each,
     /// whether it stands for several, and whether it is selected.
     fn boxes(
         &self,
         margin: usize,
-        cells: impl Iterator<Item = (Range<usize>, NodeId, bool, bool)>,
+        cells: impl Iterator<Item = (Range<usize>, FuncId, bool, bool)>,
     ) -> Line<'static> {
         let mut spans = vec![Span::raw(" ".repeat(margin))];
         let mut column = 0;
         let mut last_color = None;
-        for (columns, node, several, selected) in cells {
-            let func = self.state.view.func(node);
+        for (columns, func, several, selected) in cells {
             let mut color = self.box_color(func, several);
             if columns.start > column {
                 spans.push(Span::raw(" ".repeat(columns.start - column)));
@@ -381,7 +384,7 @@ impl App {
                 self.margin,
                 cells.map(|cell| {
                     let selected = self.stack.is_selected(depth, &cell);
-                    (cell.start..cell.end, cell.node, false, selected)
+                    (cell.start..cell.end, self.state.view.func(cell.node), false, selected)
                 }),
             )
         }));
@@ -418,7 +421,7 @@ impl App {
             column = columns.end;
             let color = markers::color(marker.kind) - if shaded { 36 } else { 0 };
             let text =
-                marker_text(marker, lane.title.is_empty() && self.place == Place::StackChart);
+                markers::text(marker, lane.title.is_empty() && self.place == Place::StackChart);
             let style = box_style(color, selected == Some(i));
             spans.push(Span::styled(fit(&text, columns.len()), style));
         }
@@ -436,7 +439,7 @@ impl App {
             " {} at {}, {thread}  {}",
             marker_length(profile, marker),
             time_text(marker.start),
-            marker_text(marker, true),
+            markers::text(marker, true),
         );
         let lanes = self.markers.lanes.iter().skip(self.markers.top);
         let lines = lanes
@@ -457,7 +460,7 @@ impl App {
                 i == self.markers.cursor.selected,
                 numbers,
                 "",
-                Span::raw(marker_text(marker, true)),
+                Span::raw(markers::text(marker, true)),
             );
             line.spans.push(Span::styled(thread.unwrap_or_default(), DIM));
             line
@@ -517,7 +520,36 @@ impl App {
         (format!("{own:>10} {:>6} {total:>10} {:>6}  {name}", "%", "%"), rows)
     }
 
+    /// The flame graphs of callers and callees, below what is selected.
+    fn side_rows(&self, callers: &Callers, graphs: &Sandwich) -> (String, Vec<Line<'static>>) {
+        let side = graphs.side();
+        let tree = &side.merged.tree;
+        let node = side.flame.selected.unwrap_or(0);
+        let total = tree.total[node as usize];
+        let details = format!(
+            " {} {:.1}% of {}  {}",
+            self.state.weight_text(total),
+            100.0 * total / callers.total,
+            self.state.label(callers.func),
+            self.state.label(side.func(node)),
+        );
+        let lines = (0..self.body.height as usize).map(|line| {
+            let (side, cells) = graphs.row(line);
+            let cells = cells.iter().map(|cell| {
+                let selected = graphs.is_selected(side, cell.node);
+                (cell.start..cell.end, side.func(cell.node), cell.several, selected)
+            });
+            self.boxes(0, cells)
+        });
+        (details, lines.collect())
+    }
+
     fn caller_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        if let Some(callers) = &self.callers
+            && let Some(graphs) = &callers.graphs
+        {
+            return self.side_rows(callers, graphs);
+        }
         let visible = self.visible();
         let callers = self.callers.as_ref().expect("the view has a function");
         let rows = visible.map(|i| {
@@ -581,6 +613,7 @@ impl App {
                     Command::Flip => Some(self.flame.flipped),
                     Command::ChartMarkers => Some(self.stack.markers),
                     Command::Timeline => Some(self.timeline.open),
+                    Command::SideGraphs => Some(self.side_graphs),
                     _ => None,
                 };
                 let mut lines = vec![Line::styled(format!(" {title}"), BAR)];
@@ -592,9 +625,61 @@ impl App {
                 lines
             }
             Some(Panel::Picker(picker)) => picker_lines(picker, most.min(12)),
+            Some(Panel::Description(func)) => self.description(*func),
             _ => Vec::new(),
         };
         lines.truncate(most);
+        lines
+    }
+
+    /// Where a function is, and what it costs.
+    fn description(&self, func: FuncId) -> Vec<Line<'static>> {
+        let state = &self.state;
+        let found = neighbors(&state.view, &state.tree, func);
+        let function = &state.profile.funcs[func as usize];
+        let field = |name: &str, value: String| {
+            Line::from(vec![Span::styled(format!(" {:<9}", format!("{name}:")), DIM), value.into()])
+        };
+        let kind = match function.kind {
+            Kind::Code => "the program's code",
+            Kind::Foreign => "foreign code",
+            Kind::Assembly => "assembly",
+            Kind::Gc => "garbage collector",
+            Kind::Unknown => "unknown",
+            Kind::Group => "collapsed functions",
+        };
+        let label = &state.profile.group_label;
+        let label = label[..label.len().min(1)].to_uppercase() + label.get(1..).unwrap_or("");
+        let mut lines = vec![Line::styled(format!(" {}", function.name), BAR)];
+        lines.push(field("Kind", kind.into()));
+        if let Some(group) = &function.group {
+            lines.push(field(&label, group.clone()));
+        }
+        if let Some(file) = &function.file {
+            let line = function.line.map_or(String::new(), |line| format!(":{line}"));
+            lines.push(field("Source", format!("{file}{line}")));
+        }
+        let cost = |weight| {
+            let unit = unit_name(state.profile.unit);
+            format!("{} {unit}, {:.1}%", state.weight_text(weight), state.percent(weight))
+        };
+        lines.push(field("Total", cost(found.total)));
+        lines.push(field("Self", cost(found.own)));
+        // The main ones, as parts of its total.
+        let list = |name: &str, items: Vec<(Option<FuncId>, f64)>| {
+            let mut lines = Vec::new();
+            for (i, (func, weight)) in items.iter().take(4).enumerate() {
+                let percent = 100.0 * weight / found.total;
+                let func = func.map_or("(nothing)", |func| state.label(func));
+                let name = if i == 0 { format!("{name}:") } else { String::new() };
+                let text = format!("{percent:>5.1}%  {func}");
+                lines.push(Line::from(vec![Span::styled(format!(" {name:<9}"), DIM), text.into()]));
+            }
+            lines
+        };
+        lines.extend(list("Callers", found.callers));
+        let callees = found.callees.into_iter().map(|(func, weight)| (Some(func), weight));
+        lines.extend(list("Callees", callees.collect()));
         lines
     }
 
@@ -605,6 +690,12 @@ impl App {
                 (" Show only samples with (a,b,...): ", text)
             }
             Some(Panel::Prompt { ask: Ask::Search, text }) => (" Search (a,b,...): ", text),
+            Some(Panel::Prompt { ask: Ask::Export, text }) => {
+                (" Export to (.json: whole profile, .folded: stacks shown): ", text)
+            }
+            Some(Panel::Prompt { ask: Ask::Overwrite, text }) => {
+                (" That file exists. Replace it? (yes or no): ", text)
+            }
             Some(Panel::Picker(picker)) => {
                 let column = picker.title.len() + 3 + Line::raw(&picker.typed).width();
                 frame.render_widget(Paragraph::new(panel), area);
@@ -634,16 +725,6 @@ fn box_style(color: u8, selected: bool) -> Style {
         BOLD.fg(Color::Indexed(231)).bg(Color::Indexed(27))
     } else {
         Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(color))
-    }
-}
-
-/// What to call `marker`: its name and details, or if only one is needed, the
-/// details, as its name is nearby.
-fn marker_text(marker: &Marker, with_name: bool) -> String {
-    match &marker.details {
-        Some(details) if with_name => format!("{}: {details}", marker.name),
-        Some(details) => details.clone(),
-        None => marker.name.clone(),
     }
 }
 
