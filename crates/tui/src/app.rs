@@ -3,6 +3,7 @@
 use crate::flame::{FlameGraph, Position};
 use crate::keys::typed;
 use crate::tables::{Callers, Choose, Cursor, FunctionList, Picker};
+use crate::timeline::Timeline;
 use crate::tree::{Snapshot, TreeView};
 use model::FuncId;
 use model::commands::{self, Command, Group, MAIN_MENU, Place, TRANSFORM_MENU};
@@ -41,6 +42,10 @@ pub struct App {
     pub callers: Option<Callers>,
     /// The view to go back to from the callers.
     before_callers: Place,
+    pub timeline: Timeline,
+    /// What the views showed before the timeline's selection began to change,
+    /// so that places without samples in some of it are not lost.
+    before_selection: Option<Shown>,
     pub panel: Option<Panel>,
     pub search: Option<String>,
     /// Whether each function matches the search.
@@ -67,6 +72,8 @@ impl App {
             place: Place::CallTree,
             callers: None,
             before_callers: Place::CallTree,
+            timeline: Timeline::new(&state),
+            before_selection: None,
             panel: None,
             search: None,
             matching: Vec::new(),
@@ -76,6 +83,11 @@ impl App {
             quit: false,
             state,
         }
+    }
+
+    /// Where the keys go.
+    pub fn focus(&self) -> Place {
+        if self.timeline.focused { Place::Timeline } else { self.place }
     }
 
     /// The function that commands apply to.
@@ -102,24 +114,30 @@ impl App {
         self.message.clear();
         match self.panel.take() {
             None => {
-                let command = commands::find(MAIN_MENU, self.place, key)
-                    .or_else(|| commands::find(TRANSFORM_MENU, self.place, key));
+                let command = commands::find(MAIN_MENU, self.focus(), key)
+                    .or_else(|| commands::find(TRANSFORM_MENU, self.focus(), key));
                 match command {
                     Some(command) => self.run(command),
-                    None if matches!(key, "ESC" | "C-g") => {}
+                    None if matches!(key, "ESC" | "C-g") => {
+                        if self.timeline.focused {
+                            self.timeline.cancel();
+                        }
+                    }
                     None if key == "C-c" => self.quit = true,
                     None => self.message = format!("{key} does nothing here: ? shows the keys"),
                 }
             }
             Some(_) if matches!(key, "ESC" | "C-g" | "C-c") => {}
-            Some(Panel::Menu { title, groups }) => match commands::find(groups, self.place, key) {
-                Some(command) => self.run(command),
-                None if key == "q" => {}
-                None => {
-                    self.message = format!("{key} is not in this menu: ESC closes it");
-                    self.panel = Some(Panel::Menu { title, groups });
+            Some(Panel::Menu { title, groups }) => {
+                match commands::find(groups, self.focus(), key) {
+                    Some(command) => self.run(command),
+                    None if key == "q" => {}
+                    None => {
+                        self.message = format!("{key} is not in this menu: ESC closes it");
+                        self.panel = Some(Panel::Menu { title, groups });
+                    }
                 }
-            },
+            }
             Some(Panel::Prompt { ask, mut text }) => {
                 if key == "RET" {
                     return self.answer(ask, text.trim());
@@ -152,12 +170,31 @@ impl App {
         if self.panel.is_some() {
             return;
         }
+        let timeline = &mut self.timeline;
+        let point = (event.column, event.row).into();
         match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if timeline.plot.contains(point) => {
+                let row = timeline.top + (event.row - timeline.plot.y) as usize;
+                timeline.focused = true;
+                timeline.press(row, (event.column - timeline.plot.x) as usize);
+                self.follow();
+            }
+            MouseEventKind::Down(MouseButton::Left) if timeline.names.contains(point) => {
+                let row = timeline.top + (event.row - timeline.names.y) as usize;
+                timeline.row = row.min(timeline.order.len() - 1);
+                self.show_thread();
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                timeline.drag(&self.state.profile, event.column);
+            }
+            MouseEventKind::Up(MouseButton::Left) => timeline.release(),
             MouseEventKind::ScrollDown => self.go(3),
             MouseEventKind::ScrollUp => self.go(-3),
             MouseEventKind::Down(MouseButton::Left)
                 if self.body.contains((event.column, event.row).into()) =>
             {
+                self.timeline.focused = false;
+                self.before_selection = None;
                 let line = (event.row - self.body.y) as usize;
                 if self.place == Place::FlameGraph {
                     let depth = self.flame.depth_of_line(line, self.body.height as usize);
@@ -186,6 +223,10 @@ impl App {
     }
 
     fn go(&mut self, by: isize) {
+        if self.timeline.focused {
+            self.timeline.go_to_row(by);
+            return self.follow();
+        }
         if self.place == Place::FlameGraph {
             let deeper = (by > 0) != self.flame.flipped;
             for _ in 0..by.unsigned_abs() {
@@ -200,6 +241,17 @@ impl App {
     }
 
     fn run(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::CallTree | Command::FlameGraph | Command::FunctionList | Command::Callers
+        ) {
+            self.timeline.focused = false;
+        }
+        if !self.timeline.focused {
+            // What is selected from now on is what the user wants.
+            self.apply_selection();
+            self.before_selection = None;
+        }
         let page = (self.body.height as isize - 1).max(1);
         match command {
             Command::CallTree => {
@@ -227,6 +279,46 @@ impl App {
                 };
                 self.callers = Callers::new(&self.state, func, history);
             }
+            Command::Timeline | Command::OtherView if !self.state.profile.is_timed() => {
+                self.message = "This profile doesn't say when samples were taken".into();
+            }
+            Command::Timeline => {
+                self.timeline.open = !self.timeline.open;
+                self.timeline.focused = false;
+                if self.timeline.open {
+                    self.message = "o goes to the timeline, to choose a time".into();
+                }
+            }
+            Command::OtherView => {
+                self.timeline.focused = !self.timeline.focused;
+                self.timeline.open = true;
+            }
+            Command::EarlierTime | Command::LaterTime => {
+                let by = if command == Command::LaterTime { 1 } else { -1 };
+                self.timeline.go(&self.state.profile, by);
+                self.follow();
+            }
+            Command::ExtendEarlier | Command::ExtendLater => {
+                let by = if command == Command::ExtendLater { 1 } else { -1 };
+                self.timeline.extend(&self.state.profile, by);
+            }
+            Command::MarkTime => {
+                if self.timeline.toggle_mark() {
+                    self.message = "Move to select a time, and RET zooms into it".into();
+                }
+            }
+            Command::ZoomTime => {
+                if !self.timeline.zoom(&self.state.profile) {
+                    self.message =
+                        "Select a time first: drag the mouse, or use S-<left> and S-<right>".into();
+                }
+            }
+            Command::UndoTime => {
+                if !self.timeline.back() {
+                    self.message = "The timeline shows the whole profile".into();
+                }
+            }
+            Command::ShowThread => self.show_thread(),
             Command::Filter => self.ask(Ask::Filter, self.state.filter().map(str::to_owned)),
             Command::Search => self.ask(Ask::Search, self.search.clone()),
             Command::NextMatch | Command::PreviousMatch => {
@@ -247,6 +339,7 @@ impl App {
             }
             Command::SelectThread => self.pick_thread(),
             Command::UndoTransform => match self.state.transforms().len() {
+                0 if self.timeline.back() => {}
                 0 => self.message = "There are no transforms to undo".into(),
                 count => self.undo_to(count - 1),
             },
@@ -336,9 +429,59 @@ impl App {
             Command::PageUp => self.go(-page),
             Command::First => self.go(isize::MIN),
             Command::Last => self.go(isize::MAX),
+            Command::Quit if self.timeline.focused => {
+                self.timeline.focused = false;
+                self.timeline.open = false;
+            }
             Command::Quit if self.place == Place::Callers => self.leave_callers(),
             Command::Quit => self.quit = true,
         }
+    }
+
+    /// Show the samples of the time chosen in the timeline, if it changed. This
+    /// waits until they are needed, as dragging the mouse changes it often.
+    pub fn apply_selection(&mut self) {
+        let range = self.timeline.shown();
+        if range == self.state.selection().range {
+            return;
+        }
+        let shown = self.before_selection.take().unwrap_or_else(|| self.shown());
+        let selection = Selection { range, ..self.state.selection().clone() };
+        self.state.select(selection);
+        self.update(&shown);
+        self.before_selection = Some(shown);
+    }
+
+    /// Show in the view what was running at the timeline's cursor.
+    fn follow(&mut self) {
+        self.apply_selection();
+        let Some(node) = self.timeline.node(&self.state) else { return };
+        self.before_selection = None;
+        let path = self.state.view.nodes.items(node);
+        let func = self.state.view.func(node);
+        match self.place {
+            Place::FlameGraph => {
+                let node = self.state.nearest_node(&path);
+                self.flame.select(&self.state, node);
+            }
+            Place::FunctionList => {
+                if self.functions.rows.iter().any(|row| row.func == func) {
+                    self.functions.select(Some(func));
+                }
+            }
+            Place::Callers => {}
+            _ if self.tree.is_inverted() => self.tree.select_path(&self.state, &[func]),
+            _ => self.tree.select_path(&self.state, &path),
+        }
+    }
+
+    /// Show only the samples of the timeline's thread, or if it is so, all.
+    fn show_thread(&mut self) {
+        self.apply_selection();
+        let thread = self.timeline.thread();
+        let only = self.state.selection().threads == [thread];
+        self.before_selection = None;
+        self.chosen(Choose::Thread, if only { 0 } else { thread + 1 });
     }
 
     /// Show the flame graph, at what was selected in the view before.

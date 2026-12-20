@@ -1,8 +1,11 @@
 //! Drawing the views. Colors are those of the terminal, to suit any theme.
 
 use crate::app::{App, Ask, Panel};
-use crate::tables::{Picker, Relation, Sort};
+use crate::tables::{Cursor, Picker, Relation, Sort};
+use crate::timeline::ticks;
 use model::commands::{Command, Group, Place};
+use model::layout::activity;
+use model::text::time_text;
 use model::{FuncId, Kind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -22,11 +25,16 @@ const TREE_COLUMNS: usize = 29;
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.apply_selection();
         let trail = self.trail();
         let panel = self.panel_lines(area);
-        let [title, steps, header, body, bottom] = Layout::vertical([
+        // Leave room for the view.
+        let rows = (self.timeline.order.len() as u16).min(6).min(area.height / 4);
+        let strip = if self.timeline.open && rows > 0 { rows + 2 } else { 0 };
+        let [title, steps, strip, header, body, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(trail.is_some() as u16),
+            Constraint::Length(strip),
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(panel.len().max(1) as u16),
@@ -54,6 +62,7 @@ impl App {
         if let Some(trail) = trail {
             frame.render_widget(trail, steps);
         }
+        self.draw_timeline(frame, strip);
         let (columns, rows) = match self.place {
             Place::FunctionList => self.function_rows(),
             Place::FlameGraph => self.flame_rows(),
@@ -73,6 +82,106 @@ impl App {
             frame.render_widget(Paragraph::new(text).style(DIM), body);
         }
         self.draw_bottom(frame, bottom, panel);
+    }
+
+    fn draw_timeline(&mut self, frame: &mut Frame, area: Rect) {
+        (self.timeline.names, self.timeline.plot) = Default::default();
+        if area.height < 3 {
+            return;
+        }
+        let profile = &self.state.profile;
+        let name_width = |t: &model::Thread| Line::raw(t.name.as_str()).width();
+        let longest = profile.threads.iter().map(name_width).max().unwrap_or(0);
+        let left = (longest + 2).min(area.width as usize / 4).max(1) as u16;
+        let [info, axis, rows] =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+                .areas(area);
+        let [names, plot] =
+            Layout::horizontal([Constraint::Length(left), Constraint::Min(1)]).areas(rows);
+        let timeline = &mut self.timeline;
+        (timeline.names, timeline.plot) = (names, plot);
+        timeline.set_columns(plot.width as usize);
+        let mut cursor = Cursor { selected: timeline.row, top: timeline.top };
+        cursor.scroll(timeline.order.len(), rows.height as usize);
+        timeline.top = cursor.top;
+
+        let range = timeline.range(profile);
+        let buffer = frame.buffer_mut();
+        for (column, label) in ticks(&range, plot.width as usize) {
+            let room = plot.width as usize - column;
+            // Not a part of it, which could be taken for another time.
+            if label.chars().count() < room {
+                let x = plot.x + column as u16;
+                buffer.set_stringn(x, axis.y, format!("╷{label}"), room, DIM);
+            }
+        }
+        let selected = timeline.selected_columns(profile);
+        let (focused, spot, at, top) =
+            (timeline.focused, timeline.spot, (timeline.row, timeline.column), timeline.top);
+        let order = timeline.order.clone();
+        let usage = timeline.usage(profile);
+        for y in 0..rows.height as usize {
+            let Some(&thread) = order.get(top + y) else { break };
+            let shown = self.state.selection().threads.contains(&thread);
+            let line = rows.y + y as u16;
+            let style = match top + y == at.0 && focused {
+                true => SELECTED,
+                false if shown => Style::new(),
+                false => DIM,
+            };
+            let name = fit(&profile.threads[thread].name, left as usize - 1);
+            buffer.set_stringn(names.x, line, name, left as usize - 1, style);
+            for (x, share) in usage.threads[top + y].iter().enumerate() {
+                let bars = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇"];
+                // Any use is more than none.
+                let bar = bars[(share * 7.0).ceil() as usize];
+                // Most of it can be lost in one column.
+                let paused = usage.pauses[x] >= 0.25;
+                let mut style = Style::new().fg(if paused { Color::Magenta } else { Color::Green });
+                if !shown {
+                    style = style.patch(DIM);
+                }
+                if selected.contains(&x) {
+                    style = style.bg(Color::DarkGray);
+                }
+                if (top + y, x) == at && (focused || spot) {
+                    style = Style::new().fg(Color::Black).bg(Color::Yellow);
+                }
+                buffer.set_string(plot.x + x as u16, line, bar, style);
+            }
+        }
+        let text = self.timeline_text();
+        let style = if focused { BAR } else { BOLD };
+        frame.render_widget(Paragraph::new(text).style(style), info);
+    }
+
+    /// What the timeline has at the cursor, and what is selected.
+    fn timeline_text(&self) -> String {
+        let (state, timeline) = (&self.state, &self.timeline);
+        let profile = &state.profile;
+        let thread = &profile.threads[timeline.thread()];
+        let mut text = " Timeline".to_owned();
+        if let Some(selection) = &timeline.selection {
+            let usage = activity(profile, thread, selection, 1)[0];
+            text.push_str(&format!(
+                " · selected {} to {} ({}), {} used {:.0}% of a CPU",
+                time_text(selection.start),
+                time_text(selection.end),
+                time_text(selection.end - selection.start),
+                thread.name,
+                100.0 * usage,
+            ));
+        }
+        if timeline.spot {
+            let time = timeline.time(profile);
+            let running = match (timeline.node(state), thread.sample_at(time)) {
+                (Some(node), _) => state.label(state.view.func(node)),
+                (None, Some(i)) if thread.stacks[i].is_some() => "(not shown)",
+                _ => "(idle)",
+            };
+            text.push_str(&format!(" · at {}: {running}", time_text(time)));
+        }
+        text
     }
 
     /// The rows of the view to draw, as indices.
@@ -297,7 +406,7 @@ impl App {
                     _ => None,
                 };
                 let mut lines = vec![Line::styled(format!(" {title}"), BAR)];
-                lines.extend(menu_lines(groups, self.place, area.width as usize, &is_on));
+                lines.extend(menu_lines(groups, self.focus(), area.width as usize, &is_on));
                 if !self.message.is_empty() {
                     lines.truncate(most - 1);
                     lines.push(Line::raw(format!(" {}", self.message)));

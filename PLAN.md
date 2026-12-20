@@ -37,6 +37,9 @@ It shows profiles that other programs record. It does not record them.
   Profiler's format. Frames keep lines and addresses. Samples have one
   weight: if perf recorded several events, `--event` chooses which to read.
 - Transforms are applied once per unique stack, not once per sample.
+- A sample stands for the time since the one before. But unless idle threads
+  were sampled too, it only stands for the CPU time used after a long gap, as
+  the thread was waiting: `Profile::find_starts`.
 - Inverted trees find callers only when they are shown: whole, they can have as
   many nodes as the frames of all stacks.
 - The state of a view (thread, time range, filter, transforms, selection) is
@@ -126,7 +129,7 @@ pinned, and code that uses it stays in the `gui` crate.
    stack chart and markers.
 
    Done on 2026-12-20: `PROG tui FILE`, with the call tree, inverted or not,
-   flame graph, function list, callers and callees, transforms, filter, search, threads and
+   flame graph, timeline with selection of time, function list, callers and callees, transforms, filter, search, threads and
    menus. What it shows (`State`) and the table of commands are in the `model`
    crate, for the GUI to share.
 

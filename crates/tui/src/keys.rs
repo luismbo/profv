@@ -23,6 +23,10 @@ pub fn name(event: KeyEvent) -> Option<String> {
         KeyCode::PageDown => "<next>".to_owned(),
         _ => return None,
     };
+    let arrow = matches!(event.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
+    if arrow && event.modifiers.contains(KeyModifiers::SHIFT) {
+        name.insert_str(0, "S-");
+    }
     if event.modifiers.contains(KeyModifiers::ALT) {
         name.insert_str(0, "M-");
     }

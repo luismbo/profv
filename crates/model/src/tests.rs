@@ -1,8 +1,8 @@
 use crate::inverted::{InvertedId, InvertedTree};
-use crate::layout::{Chart, Span, activity};
+use crate::layout::{Chart, Span, activity, pauses};
 use crate::tree::CallTree;
 use crate::view::{Transform, View, ViewOptions};
-use crate::{Frame, Func, FuncId, Profile, Thread, stats, synthetic};
+use crate::{Frame, Func, FuncId, Marker, MarkerKind, Mode, Profile, Thread, stats, synthetic};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -345,4 +345,40 @@ fn plain_views_are_like_rewritten_ones() {
         let items = |view: &View| view.node(*stack).map(|node| view.nodes.items(node));
         assert_eq!(items(&plain), items(&other));
     }
+}
+
+#[test]
+fn samples_do_not_stand_for_time_spent_waiting() {
+    let mut p = letters(&[&["ab", "ab", "ab", "ab", "ac", "ac"]]);
+    p.threads[0].times = vec![1.0, 2.0, 3.0, 4.0, 20.0, 21.0];
+    p.threads[0].cpu = vec![None, Some(1.0), Some(1.0), Some(0.5), Some(2.0), Some(1.0)];
+    p.range = 0.0..21.0;
+    p.mode = Mode::Cpu;
+    p.find_starts();
+    let t = &p.threads[0];
+    assert_eq!(t.starts, [0.0, 1.0, 2.0, 3.0, 18.0, 20.0]);
+    assert_eq!(t.samples_in(Some(&(6.0..10.0))).len(), 0);
+    assert_eq!(t.samples_in(Some(&(6.0..19.0))), 4..5);
+    assert_eq!((t.sample_at(10.0), t.sample_at(18.5), t.sample_at(22.0)), (None, Some(4), None));
+    let busy = activity(&p, t, &p.range, 7);
+    assert_eq!(busy, [1.0, 0.5 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    // If all threads are sampled, it was really running, if only to wait.
+    p.mode = Mode::Time;
+    p.find_starts();
+    assert_eq!(p.threads[0].starts[4], 4.0);
+}
+
+#[test]
+fn pauses_are_garbage_collections() {
+    let mut p = letters(&[&["a", "a", "a", "a"]]);
+    let gc = |start, end| Marker {
+        kind: MarkerKind::Gc,
+        thread: None,
+        name: "GC".into(),
+        start,
+        end: Some(end),
+        details: None,
+    };
+    p.markers = vec![gc(0.5, 1.5), Marker { kind: MarkerKind::User, ..gc(2.0, 3.0) }];
+    assert_eq!(pauses(&p, &(0.0..4.0), 4), [0.5, 0.5, 0.0, 0.0]);
 }

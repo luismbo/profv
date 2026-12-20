@@ -2,7 +2,7 @@
 
 use crate::tree::CallTree;
 use crate::view::View;
-use crate::{NodeId, Profile, Thread};
+use crate::{MarkerKind, NodeId, Profile, Thread};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,25 +179,47 @@ fn skip(spans: &[Span], from: usize, time: f64) -> usize {
     low + spans[low..high].partition_point(|s| s.end <= time)
 }
 
-/// How much of the time a thread had a stack, in each of `bins` equal parts of `range`, from 0 to 1.
+/// How much of each of `bins` equal parts of `range` a thread was running,
+/// from 0 to 1. That is the CPU time it used, if known, or else the time that
+/// it has a stack.
 pub fn activity(profile: &Profile, thread: &Thread, range: &Range<f64>, bins: usize) -> Vec<f32> {
     let mut busy = vec![0f64; bins];
-    if !thread.is_timed() {
-        return vec![0.0; bins];
-    }
-    let size = (range.end - range.start) / bins as f64;
-    for i in thread.samples_in(Some(range)) {
-        if thread.stacks[i].is_none() {
-            continue;
-        }
-        let span = thread.span(i, profile.range.start);
-        let start = (span.start.max(range.start) - range.start) / size;
-        let end = (span.end.min(range.end) - range.start) / size;
-        let mut bin = start as usize;
-        while bin < bins && (bin as f64) < end {
-            busy[bin] += end.min(bin as f64 + 1.0) - start.max(bin as f64);
-            bin += 1;
+    if thread.is_timed() {
+        for i in thread.samples_in(Some(range)) {
+            let span = thread.span(i, profile.range.start);
+            let share = match thread.cpu.get(i).copied().flatten() {
+                Some(cpu) => (cpu / (span.end - span.start)).clamp(0.0, 1.0),
+                None => thread.stacks[i].is_some() as u8 as f64,
+            };
+            if share > 0.0 {
+                spread(&mut busy, range, &span, share);
+            }
         }
     }
-    busy.into_iter().map(|b| b as f32).collect()
+    busy.into_iter().map(|b| b.min(1.0) as f32).collect()
+}
+
+/// How much of each of `bins` equal parts of `range` was spent in garbage
+/// collections that stopped every thread, from 0 to 1.
+pub fn pauses(profile: &Profile, range: &Range<f64>, bins: usize) -> Vec<f32> {
+    let mut paused = vec![0f64; bins];
+    for marker in profile.markers.iter().filter(|m| m.kind == MarkerKind::Gc) {
+        let span = marker.start..marker.end.unwrap_or(profile.range.end);
+        if span.start < range.end && span.end > range.start {
+            spread(&mut paused, range, &span, 1.0);
+        }
+    }
+    paused.into_iter().map(|p| p.min(1.0) as f32).collect()
+}
+
+/// Add `share` to the `bins` of `range`, for as much of each as `span` takes.
+fn spread(bins: &mut [f64], range: &Range<f64>, span: &Range<f64>, share: f64) {
+    let size = (range.end - range.start) / bins.len() as f64;
+    let start = (span.start.max(range.start) - range.start) / size;
+    let end = (span.end.min(range.end) - range.start) / size;
+    let mut bin = start as usize;
+    while bin < bins.len() && (bin as f64) < end {
+        bins[bin] += share * (end.min(bin as f64 + 1.0) - start.max(bin as f64));
+        bin += 1;
+    }
 }

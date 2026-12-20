@@ -7,6 +7,16 @@ pub enum Command {
     FlameGraph,
     FunctionList,
     Callers,
+    Timeline,
+    OtherView,
+    EarlierTime,
+    LaterTime,
+    ExtendEarlier,
+    ExtendLater,
+    MarkTime,
+    ZoomTime,
+    UndoTime,
+    ShowThread,
     Filter,
     Search,
     NextMatch,
@@ -60,6 +70,7 @@ pub enum Place {
     FlameGraph,
     FunctionList,
     Callers,
+    Timeline,
 }
 
 pub struct Item {
@@ -88,6 +99,8 @@ pub const MAIN_MENU: &[Group] = &[
             item(&["2"], "flame graph", Command::FlameGraph),
             item(&["3"], "function list", Command::FunctionList),
             item(&["S"], "callers and callees", Command::Callers),
+            item(&["0"], "timeline", Command::Timeline),
+            item(&["o"], "go to timeline, or back", Command::OtherView),
         ],
     },
     Group {
@@ -150,6 +163,20 @@ pub const MAIN_MENU: &[Group] = &[
         ],
     },
     Group {
+        title: "Timeline",
+        place: Place::Timeline,
+        items: &[
+            item(&["<right>", "C-f"], "later", Command::LaterTime),
+            item(&["<left>", "C-b"], "earlier", Command::EarlierTime),
+            item(&["S-<right>"], "select later time", Command::ExtendLater),
+            item(&["S-<left>"], "select earlier time", Command::ExtendEarlier),
+            item(&["C-SPC"], "start or stop selecting", Command::MarkTime),
+            item(&["RET"], "zoom into selection", Command::ZoomTime),
+            item(&["u", "l", "^"], "undo selection or zoom", Command::UndoTime),
+            item(&["SPC"], "only this thread, or all", Command::ShowThread),
+        ],
+    },
+    Group {
         title: "Move",
         place: Place::Anywhere,
         items: &[
@@ -201,7 +228,13 @@ mod tests {
 
     #[test]
     fn keys_do_not_clash() {
-        for place in [Place::CallTree, Place::FlameGraph, Place::FunctionList, Place::Callers] {
+        for place in [
+            Place::CallTree,
+            Place::FlameGraph,
+            Place::FunctionList,
+            Place::Callers,
+            Place::Timeline,
+        ] {
             let groups = MAIN_MENU.iter().chain(TRANSFORM_MENU);
             let mut keys: Vec<_> = groups
                 .filter(|g| g.place == Place::Anywhere || g.place == place)

@@ -392,3 +392,149 @@ fn flame_graph_edges() {
     app.mouse(click);
     assert_eq!(boxes(&mut app), ["main", "alloc"]);
 }
+
+/// Two threads for 10 ms, with samples 1 ms apart.
+fn timed() -> App {
+    let app = app(&[
+        ("main", &["a;b", "a;b", "a;c", "a;c", "a;c", "a;d", "a;d", "a;d", "a;b", "a;b"]),
+        ("worker", &["w", "w", "w", "w", "w"]),
+    ]);
+    let mut p = app.state.profile;
+    p.threads[0].times = (1..=10).map(f64::from).collect();
+    p.threads[1].times = (6..=10).map(f64::from).collect();
+    p.threads[1].starts = (5..10).map(f64::from).collect();
+    p.range = 0.0..10.0;
+    let selection = Selection::all(&p);
+    App::new(State::new(p, selection, ViewOptions::default()))
+}
+
+/// The timeline has names in 8 columns, and 100 for the time.
+fn strip(app: &mut App) -> Vec<String> {
+    screen_of(app, 108, 30)[1..5].to_vec()
+}
+
+#[test]
+fn timeline_shows_threads() {
+    let mut app = timed();
+    let lines = strip(&mut app);
+    assert_eq!(lines[0], " Timeline");
+    assert!(lines[1].starts_with("        ╷0 ms               ╷2 ms"), "{lines:?}");
+    assert_eq!(lines[2], format!("main    {}", "▇".repeat(100)));
+    assert_eq!(lines[3], format!("worker  {}{}", " ".repeat(50), "▇".repeat(50)));
+    press(&mut app, "0");
+    assert!(!screen(&mut app)[1].contains("Timeline"));
+    // Without times, there is none.
+    let mut app = example();
+    press(&mut app, "0");
+    assert!(app.message.contains("doesn't say when"));
+    press(&mut app, "o");
+    assert!(!app.timeline.open);
+}
+
+#[test]
+fn timeline_moves_the_view() {
+    let mut app = timed();
+    press(&mut app, "o");
+    strip(&mut app);
+    press(&mut app, "<right>");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("b"));
+    app.timeline.column = 54;
+    press(&mut app, "<right>");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("d"));
+    assert_eq!(strip(&mut app)[0], " Timeline · at 5.6 ms: d");
+    press(&mut app, "n");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("w"));
+    app.timeline.column = 10;
+    press(&mut app, "<right>");
+    assert!(strip(&mut app)[0].ends_with("(idle)"));
+    // Nothing was left out.
+    assert_eq!(app.state.tree.weight, 15.0);
+    press(&mut app, "ESC q");
+    assert!(!app.timeline.open && !app.quit);
+}
+
+#[test]
+fn timeline_selects_time() {
+    let mut app = timed();
+    press(&mut app, "n o");
+    let before = names(&mut app);
+    strip(&mut app);
+    app.timeline.column = 20;
+    let extend = vec!["S-<right>"; 29].join(" ");
+    press(&mut app, &extend);
+    let lines = strip(&mut app);
+    assert!(!lines[0].contains(" at "));
+    assert!(
+        lines[0].contains("selected 2.0 ms to 5.0 ms (3.0 ms), main used 100% of a CPU"),
+        "{lines:?}"
+    );
+    assert_eq!(app.state.tree.weight, 3.0);
+    let title = screen_of(&mut app, 108, 30).remove(0);
+    assert!(title.ends_with("3 of 15 samples, all 2 threads, 2.0 ms to 5.0 ms"));
+    // What was selected before is there again without the selection.
+    press(&mut app, "u");
+    assert_eq!(names(&mut app), before);
+    strip(&mut app);
+    assert_eq!(app.state.tree.weight, 15.0);
+    press(&mut app, "u");
+    assert!(app.message.contains("whole profile"));
+    press(&mut app, "RET");
+    assert!(app.message.contains("Select a time first"));
+    // Zoom twice, with a mark, and go back.
+    app.timeline.column = 50;
+    press(&mut app, "C-SPC");
+    press(&mut app, &vec!["<right>"; 49].join(" "));
+    press(&mut app, "RET");
+    assert!(strip(&mut app)[1].contains("╷5 ms") && !strip(&mut app)[1].contains("╷0 ms"));
+    assert_eq!(app.state.tree.weight, 10.0);
+    app.timeline.column = 0;
+    press(&mut app, &extend[..9]);
+    press(&mut app, "RET");
+    strip(&mut app);
+    assert_eq!(app.state.selection().range, Some(5.0..5.1));
+    press(&mut app, "u");
+    strip(&mut app);
+    assert_eq!(app.state.selection().range, Some(5.0..10.0));
+    // Only one thread, and both again.
+    press(&mut app, "n SPC");
+    assert_eq!(app.state.tree.weight, 5.0);
+    press(&mut app, "SPC");
+    assert_eq!(app.state.tree.weight, 10.0);
+    // Transforms are undone first.
+    press(&mut app, "1 < d DEL");
+    assert_eq!(app.state.tree.weight, 10.0);
+    press(&mut app, "DEL");
+    strip(&mut app);
+    assert_eq!(app.state.tree.weight, 15.0);
+}
+
+#[test]
+fn timeline_with_the_mouse() {
+    let mut app = timed();
+    strip(&mut app);
+    let event = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+    let (down, drag, up) = (
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    );
+    app.mouse(event(down, 8 + 25, 3));
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("c"));
+    app.mouse(event(drag, 8 + 49, 9));
+    app.mouse(event(up, 8 + 49, 9));
+    strip(&mut app);
+    assert_eq!(app.state.selection().range, Some(2.5..5.0));
+    // Past the end, and without pressing.
+    app.mouse(event(drag, 107, 3));
+    assert_eq!(app.timeline.selection, Some(2.5..5.0));
+    app.mouse(event(down, 0, 4));
+    assert_eq!(app.state.selection().threads, [1]);
+    app.mouse(event(down, 20, 7));
+    assert!(!app.timeline.focused);
+    for (width, height) in [(1, 1), (5, 8), (30, 12), (80, 9), (200, 50)] {
+        for keys in ["o", "<right> S-<right>", "RET", "?", "ESC n u", "o"] {
+            press(&mut app, keys);
+            screen_of(&mut app, width, height);
+        }
+    }
+}

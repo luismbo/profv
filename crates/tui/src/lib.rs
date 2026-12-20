@@ -7,6 +7,7 @@ mod keys;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod timeline;
 mod tree;
 
 use anyhow::{Context, Result, bail};

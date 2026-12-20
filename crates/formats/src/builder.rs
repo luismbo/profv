@@ -63,6 +63,7 @@ impl Builder {
             }
             profile.range = start..end;
         }
+        profile.find_starts();
         Ok(profile)
     }
 }

@@ -63,7 +63,7 @@ pub struct Frame {
 }
 
 /// Samples in order of time, if it is known. Each one stands for the time
-/// since the one before.
+/// since the one before, or since its `starts`.
 #[derive(Debug, Default, Clone)]
 pub struct Thread {
     pub name: String,
@@ -79,6 +79,9 @@ pub struct Thread {
     /// The CPU time that the thread used since the sample before, in
     /// milliseconds, or empty if unknown.
     pub cpu: Vec<Option<f64>>,
+    /// When the time that each sample stands for starts: see
+    /// `Profile::find_starts`. If empty, at the sample before.
+    pub starts: Vec<f64>,
 }
 
 impl Thread {
@@ -88,8 +91,23 @@ impl Thread {
             return 0..self.stacks.len();
         };
         let start = self.times.partition_point(|&t| t <= range.start);
-        let last = self.times.partition_point(|&t| t < range.end);
-        start..(last + 1).min(self.times.len()).max(start)
+        let mut end = self.times.partition_point(|&t| t < range.end);
+        // The next one, if what it stands for began before the end.
+        if end < self.times.len() && self.start(end).is_none_or(|start| start < range.end) {
+            end += 1;
+        }
+        start..end.max(start)
+    }
+
+    /// When the time that sample `i` stands for starts, if it is known.
+    fn start(&self, i: usize) -> Option<f64> {
+        self.starts.get(i).or_else(|| self.times.get(i.checked_sub(1)?)).copied()
+    }
+
+    /// The sample that stands for `time`.
+    pub fn sample_at(&self, time: f64) -> Option<usize> {
+        let i = self.times.partition_point(|&t| t < time);
+        (i < self.times.len() && self.start(i).is_none_or(|start| start <= time)).then_some(i)
     }
 
     pub fn is_timed(&self) -> bool {
@@ -98,8 +116,7 @@ impl Thread {
 
     /// When sample `i` starts and ends, if the first one starts at `origin`.
     pub fn span(&self, i: usize, origin: f64) -> Range<f64> {
-        let start = if i == 0 { origin } else { self.times[i - 1] };
-        start..self.times[i]
+        self.start(i).unwrap_or(origin)..self.times[i]
     }
 
     pub fn weight(&self, i: usize) -> f64 {
@@ -191,6 +208,42 @@ pub struct Profile {
 impl Profile {
     pub fn is_timed(&self) -> bool {
         self.threads.iter().any(Thread::is_timed)
+    }
+
+    /// The usual time between samples of a thread that is running: the lower
+    /// quartile, as those that wait may have none for long.
+    pub fn usual_gap(&self) -> Option<f64> {
+        let gaps = self.threads.iter().flat_map(|t| t.times.windows(2).map(|w| w[1] - w[0]));
+        let mut gaps: Vec<f64> = gaps.collect();
+        let quarter = gaps.len() / 4;
+        if gaps.is_empty() {
+            return None;
+        }
+        Some(*gaps.select_nth_unstable_by(quarter, f64::total_cmp).1)
+    }
+
+    /// Find when the time that each sample stands for starts.
+    ///
+    /// That is when the sample before was taken. But unless every thread was
+    /// sampled, even if it waited, one that waits has no samples. So after too
+    /// long without them, it is only the CPU time used since.
+    pub fn find_starts(&mut self) {
+        let Some(usual) = self.usual_gap().or(self.interval) else { return };
+        for thread in &mut self.threads {
+            let times = &thread.times;
+            let start = |i: usize| {
+                let time = times[i];
+                let Some(last) = i.checked_sub(1).map(|i| times[i]) else {
+                    return (time - usual).max(self.range.start.min(time));
+                };
+                if self.mode == Mode::Time || time - last <= 3.0 * usual {
+                    return last;
+                }
+                let cpu = thread.cpu.get(i).copied().flatten().unwrap_or(0.0);
+                last.max(time - cpu.max(usual))
+            };
+            thread.starts = (0..times.len()).map(start).collect();
+        }
     }
 
     /// What tells function `id` from others of the same name.

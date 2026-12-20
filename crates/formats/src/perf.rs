@@ -187,17 +187,6 @@ fn read_samples(text: &str) -> Vec<Sample<'_>> {
     samples
 }
 
-/// The usual time between samples of a thread, in milliseconds: the lower
-/// quartile, as a thread that waits has no samples.
-fn usual_interval(threads: &[Thread]) -> Option<f64> {
-    let gaps = threads.iter().flat_map(|t| t.times.windows(2).map(|w| w[1] - w[0]));
-    let mut gaps: Vec<f64> = gaps.collect();
-    gaps.sort_by(f64::total_cmp);
-    let gap = *gaps.get(gaps.len() / 4)?;
-    // To the microsecond, as perf's times.
-    (gap > 0.0).then(|| (gap * 1000.0).round() / 1000.0)
-}
-
 /// The events of `samples`, most common first.
 fn count_events(samples: &[Sample]) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
@@ -311,7 +300,9 @@ pub fn read(text: &str, options: &Options) -> Result<Option<Profile>> {
     let cpu = ["cycles", "cpu-cycles", "cpu-clock", "task-clock"];
     if cpu.iter().any(|name| event.starts_with(name)) {
         profile.mode = Mode::Cpu;
-        profile.interval = usual_interval(&profile.threads);
+        // To the microsecond, as perf's times.
+        let gap = profile.usual_gap().map(|gap| (gap * 1000.0).round() / 1000.0);
+        profile.interval = gap.filter(|&gap| gap > 0.0);
     }
     profile.events = events;
     builder.finish().map(Some)
