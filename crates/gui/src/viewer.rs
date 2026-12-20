@@ -85,6 +85,11 @@ pub enum Drag {
     Splitter {
         offset: f32,
     },
+    /// Change the width of the sidebar, whose left side is `offset` before
+    /// the mouse.
+    Sidebar {
+        offset: f32,
+    },
     /// Scroll the tracks, or the tree, with the mouse `offset` after the start
     /// of the thumb.
     Tracks {
@@ -126,6 +131,7 @@ pub struct Viewer {
     pub marker_list: UniformListScrollHandle,
     /// Whether each tab shows its sidebar.
     pub sidebar_open: [bool; Tab::ALL.len()],
+    pub sidebar_width: f32,
     pub timeline: Timeline,
     pub filter: Entity<TextInput>,
     pub focus: FocusHandle,
@@ -208,6 +214,7 @@ impl Viewer {
             marker_views: MarkerViews::default(),
             marker_filter,
             marker_list: UniformListScrollHandle::new(),
+            sidebar_width: crate::sidebar::WIDTH,
             sidebar_open: Tab::ALL.map(|(tab, ..)| matches!(tab, Tab::CallTree | Tab::MarkerTable)),
             timeline,
             filter,
@@ -692,6 +699,11 @@ impl Viewer {
             }
             Drag::Grip { offset } => {
                 timeline.move_selection(full, mouse - offset);
+            }
+            Drag::Sidebar { offset } => {
+                let right = window.viewport_size().width.as_f32();
+                let width = right - (e.position.x.as_f32() - offset);
+                self.sidebar_width = width.clamp(150.0, (right - 300.0).max(150.0));
             }
             Drag::Splitter { offset } => {
                 let height = (e.position.y - timeline.bounds.top()).as_f32() + offset;

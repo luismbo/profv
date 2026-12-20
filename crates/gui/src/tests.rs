@@ -716,6 +716,20 @@ fn the_sidebar() {
 }
 
 #[test]
+fn resizing_the_sidebar() {
+    let mut s = screen();
+    let y = s.in_row(0).y;
+    let from = point(px(1000.0 - 300.0 + 2.0), y);
+    s.drag(from, from - point(px(100.0), px(0.0)));
+    assert_eq!(s.read(|v| v.sidebar_width), 400.0);
+    // It leaves room for the rest.
+    s.drag(from - point(px(100.0), px(0.0)), point(px(0.0), y));
+    assert_eq!(s.read(|v| v.sidebar_width), 700.0);
+    let list = s.read(|v| v.list.0.borrow().base_handle.bounds().size.width);
+    assert!(list < px(301.0), "{list:?}");
+}
+
+#[test]
 fn hiding_tracks() {
     let mut s = screen();
     let bounds = s.read(|v| v.timeline.bounds);

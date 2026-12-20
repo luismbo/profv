@@ -158,8 +158,9 @@ pinned, and code that uses it stays in the `gui` crate.
    The timeline has tooltips with the stack of each sample, and tracks can be
    hidden, from its menu of tracks or that of each one. The stack chart can
    show the markers of its thread above, with "Show markers" or `e`, and the
-   marker table has a sidebar with the marker selected. Still to do: resizing
-   the sidebar, and trying it all on a real screen.
+   marker table has a sidebar with the marker selected; the sidebar's left
+   side can be dragged to change its width. Still to do: trying it all on a
+   real screen.
    `gui-bench FILE` replaces the prototype: it uses the window and times it. In
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph

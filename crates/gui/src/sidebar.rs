@@ -1,12 +1,14 @@
 //! The sidebar: details of the call node, or function, selected.
 
 use crate::theme::{Category, Theme};
-use crate::viewer::{Tab, Viewer};
+use crate::viewer::{Drag, Tab, Viewer};
 use gpui::{AnyElement, Context, Div, div, prelude::*, px};
 use model::text::weight_text;
 use model::{FuncId, Unit};
 
 pub const WIDTH: f32 = 300.0;
+/// Where the sidebar can be taken to change its width.
+const SPLITTER: f32 = 5.0;
 
 /// What the sidebar says.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,15 +73,35 @@ impl Viewer {
         if !has_sidebar(self.tab) || !self.sidebar_open[self.tab as usize] {
             return None;
         }
+        let splitter = div()
+            .id("sidebar-splitter")
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .w(px(SPLITTER))
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                    let right = window.viewport_size().width.as_f32();
+                    let left = right - this.sidebar_width;
+                    this.drag = Some(Drag::Sidebar { offset: e.position.x.as_f32() - left });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         let panel = div()
             .id("sidebar")
             .flex_none()
-            .w(px(WIDTH))
+            .relative()
+            .w(px(self.sidebar_width))
             .h_full()
             .overflow_y_scroll()
             .border_l_1()
             .border_color(theme.border)
             .bg(theme.raised)
+            .child(splitter)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
