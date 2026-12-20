@@ -263,3 +263,42 @@ fn diff_tree() {
     assert_eq!(json["nodes"][2]["oldTotalPercent"], 80.0);
     assert!(old.error(&format!("diff {} --depth 2", new.0.display())).contains("--tree"));
 }
+
+#[test]
+fn web() {
+    use crate::web::{Server, encode};
+    use std::io::{Read, Write};
+    assert_eq!(
+        encode("http://127.0.0.1:80/a b/p.json"),
+        "http%3A%2F%2F127.0.0.1%3A80%2Fa%20b%2Fp.json"
+    );
+    let server = Server::new(b"{}".to_vec()).unwrap();
+    let url = server.url().unwrap();
+    assert!(
+        server
+            .page()
+            .unwrap()
+            .starts_with("https://profiler.firefox.com/from-url/http%3A%2F%2F127.0.0.1%3A")
+    );
+    let (address, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let address = address.to_owned();
+    let ask = move |request: String| {
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let path = format!("/{path}");
+    let thread = std::thread::spawn(move || server.serve(Some(3)).unwrap());
+    let answer = ask(format!(
+        "GET {path} HTTP/1.1\r\nHost: x\r\nOrigin: https://profiler.firefox.com\r\n\r\n"
+    ));
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    assert!(answer.contains("Access-Control-Allow-Origin: https://profiler.firefox.com"));
+    assert!(answer.ends_with("\r\n\r\n{}"));
+    assert!(ask(format!("OPTIONS {path} HTTP/1.1\r\n\r\n")).starts_with("HTTP/1.1 204"));
+    // Others don't know where it is.
+    assert!(ask("GET /profile.json HTTP/1.1\r\n\r\n".into()).starts_with("HTTP/1.1 404"));
+    assert_eq!(thread.join().unwrap(), 1);
+}

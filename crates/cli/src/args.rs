@@ -39,6 +39,8 @@ pub enum Command {
     Tui(Tui),
     /// Explore a profile in a window
     Gui(Gui),
+    /// Open a profile in the Firefox Profiler, in the browser
+    Web(Web),
 }
 
 #[derive(Args, Clone)]
@@ -248,6 +250,21 @@ pub struct Gui {
     /// Which event to show, if perf recorded several [default: the most common]
     #[arg(long, value_name = "NAME")]
     pub event: Option<String>,
+}
+
+#[derive(Args)]
+#[command(after_help = "The profile is served from this computer, only to the Firefox \
+    Profiler's page, until you stop it with Ctrl-C. It is not uploaded unless you choose to \
+    from the page. Chrome asks if the page may reach this computer, and it must be allowed.")]
+pub struct Web {
+    /// The profile, or - for the standard input
+    pub file: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
+    /// Only say the address of the page, without opening a browser
+    #[arg(long)]
+    pub no_browser: bool,
 }
 
 #[derive(Args)]

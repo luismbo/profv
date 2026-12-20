@@ -194,6 +194,11 @@ pinned, and code that uses it stays in the `gui` crate.
    if both have intervals, or else new samples are scaled to weigh as much
    in all as the old ones. Its call tree and function list show changes,
    biggest first, with percentages of the old profile; graphs refuse it.
+   `web FILE` serves the profile, as the Firefox Profiler's JSON, on
+   127.0.0.1 at a path that can't be guessed, only to the page's origin, and
+   opens `profiler.firefox.com/from-url/...` in the browser, as samply does.
+   It loads in Chromium 147 (headless, with its check of local network
+   access off, as it can't ask), with the eprof demo's three threads.
 
 ## Risks
 

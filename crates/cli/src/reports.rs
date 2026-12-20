@@ -53,6 +53,21 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
             start_gui(options)?;
             Ok(String::new())
         }
+        Command::Web(options) => {
+            let input =
+                Input { file: options.file.clone(), event: options.event.clone(), json: false };
+            let profile = open(&input)?;
+            let server = crate::web::Server::new(formats::firefox_json(&profile)?)?;
+            let page = server.page()?;
+            println!("Serving the profile to the Firefox Profiler at {page}");
+            println!("Chrome asks if the page may reach this computer: allow it.");
+            println!("Press Ctrl-C to stop.");
+            if !options.no_browser {
+                crate::web::open_browser(&page)?;
+            }
+            server.serve(None)?;
+            Ok(String::new())
+        }
     }
 }
 

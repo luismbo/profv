@@ -15,6 +15,7 @@ mod sexp;
 mod speedscope;
 mod write;
 
+pub use firefox_writer::json as firefox_json;
 pub use write::{Format, format_of, write_file};
 
 use anyhow::{Context, Result, bail};

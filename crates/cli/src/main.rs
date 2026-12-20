@@ -7,6 +7,7 @@ mod reports;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod web;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
