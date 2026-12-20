@@ -1,0 +1,423 @@
+//! The reports.
+
+use crate::args::{Callers, Command, Info, Markers, Report, Tree};
+use crate::output::*;
+use crate::selection::{Selection, Shown, find_function, open, parse_time};
+use anyhow::{Result, bail};
+use clap::ArgMatches;
+use model::inverted::InvertedTree;
+use model::stats;
+use model::view::matches as matches_text;
+use model::{FuncId, Marker, Profile};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
+    match command {
+        Command::Info(options) => info(options),
+        Command::Report(options) => report(options, matches),
+        Command::Tree(options) => tree(options, matches),
+        Command::Callers(options) => callers(options, matches),
+        Command::Markers(options) => markers(options),
+    }
+}
+
+fn warnings(profile: &Profile) -> String {
+    profile.warnings.iter().map(|warning| format!("Warning: {warning}\n")).collect()
+}
+
+/// How many of `count` to show, where a `limit` of 0 shows all.
+fn limited(count: usize, limit: usize) -> usize {
+    if limit == 0 { count } else { count.min(limit) }
+}
+
+fn info(options: &Info) -> Result<String> {
+    let profile = open(&options.input)?;
+    let mut threads: Vec<_> = (0..profile.threads.len()).collect();
+    let totals: Vec<f64> = profile.threads.iter().map(|t| t.total()).collect();
+    threads.sort_by(|&a, &b| totals[b].total_cmp(&totals[a]));
+    let count_markers = |i: usize| profile.markers.iter().filter(|m| m.thread == Some(i)).count();
+    if options.input.json {
+        let mut value = json_start("info", &options.input.file, &profile);
+        value["product"] = json!(profile.product);
+        value["mode"] = json!(mode_name(profile.mode));
+        value["intervalMs"] = json!(profile.interval);
+        value["startTimeMs"] = json!(profile.start_time);
+        value["durationMs"] =
+            json!(profile.is_timed().then_some(profile.range.end - profile.range.start));
+        value["groupLabel"] = json!(profile.group_label);
+        value["functions"] = json!(profile.funcs.len());
+        value["markers"] = json!(profile.markers.len());
+        let event = |(name, samples)| json!({"name": name, "samples": samples});
+        value["events"] = profile.events.iter().cloned().map(event).collect();
+        value["threads"] = threads
+            .iter()
+            .map(|&i| {
+                let thread = &profile.threads[i];
+                json!({
+                    "name": thread.name,
+                    "process": thread.process,
+                    "pid": thread.pid,
+                    "tid": thread.tid,
+                    "weight": totals[i],
+                    "markers": count_markers(i),
+                })
+            })
+            .collect();
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&profile);
+    let unit = unit_name(profile.unit);
+    let mut line = |name: &str, value: String| writeln!(out, "{name:<11}{value}").unwrap();
+    line("Format:", profile.format.to_owned());
+    if let Some(product) = &profile.product {
+        line("Program:", product.clone());
+    }
+    line("Mode:", mode_name(profile.mode).to_owned());
+    if profile.is_timed() {
+        line("Duration:", time_text(profile.range.end - profile.range.start));
+    } else {
+        line("Duration:", "unknown, as samples have no times".to_owned());
+    }
+    if let Some(interval) = profile.interval {
+        line("Interval:", time_text(interval));
+    }
+    line("Total:", format!("{} {unit}", weight_text(totals.iter().sum(), profile.unit)));
+    line("Functions:", profile.funcs.len().to_string());
+    if profile.records_markers || !profile.markers.is_empty() {
+        line("Markers:", profile.markers.len().to_string());
+    }
+    if !profile.events.is_empty() {
+        let events = profile.events.iter().map(|(name, count)| format!("{name} ({count})"));
+        line("Events:", events.collect::<Vec<_>>().join(", "));
+    }
+    write!(out, "\n{:>12}  {:>7}  Thread\n", capital(unit), "Markers")?;
+    for i in threads {
+        let weight = weight_text(totals[i], profile.unit);
+        writeln!(out, "{weight:>12}  {:>7}  {}", count_markers(i), profile.threads[i].name)?;
+    }
+    Ok(out)
+}
+
+fn capital(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
+}
+
+fn report(options: &Report, matches: &ArgMatches) -> Result<String> {
+    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let mut rows = stats::functions(&shown.profile, &shown.view, &shown.tree);
+    if options.by_total {
+        rows.sort_by(|a, b| b.total.total_cmp(&a.total).then(b.own.total_cmp(&a.own)));
+    }
+    if let Some(search) = &options.search {
+        rows.retain(|row| matches_text(search, &shown.labels[row.func as usize]));
+    }
+    let count = limited(rows.len(), options.limit);
+    let left = rows.len() - count;
+    if options.input.json {
+        let mut value = json_start("report", &options.input.file, &shown.profile);
+        value["shown"] = json_shown(&shown);
+        value["functions"] = rows[..count]
+            .iter()
+            .map(|row| {
+                let mut value = json_function(&shown, row.func);
+                value["self"] = json!(row.own);
+                value["selfPercent"] = json!(shown.percent(row.own));
+                value["total"] = json!(row.total);
+                value["totalPercent"] = json!(shown.percent(row.total));
+                value
+            })
+            .collect();
+        value["omitted"] = json!(left);
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&shown.profile);
+    writeln!(out, "{}\n", summary(&shown))?;
+    writeln!(out, "{:>10} {:>6}  {:>10} {:>6}  Function", "Self", "%", "Total", "%")?;
+    for row in &rows[..count] {
+        let weight = |weight| weight_text(weight, shown.profile.unit);
+        writeln!(
+            out,
+            "{:>10} {:>5.1}%  {:>10} {:>5.1}%  {}",
+            weight(row.own),
+            shown.percent(row.own),
+            weight(row.total),
+            shown.percent(row.total),
+            shown.labels[row.func as usize]
+        )?;
+    }
+    if left > 0 {
+        writeln!(out, "\n{} more: use --limit 0 to show all", count_text(left, "function"))?;
+    }
+    Ok(out)
+}
+
+/// A line of the call tree.
+struct Line {
+    depth: usize,
+    func: FuncId,
+    own: f64,
+    total: f64,
+}
+
+fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
+    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let least = options.min_percent / 100.0 * shown.tree.weight;
+    let mut inverted = options.inverted.then(|| InvertedTree::new(&shown.view, &shown.tree));
+    let mut lines: Vec<Line> = Vec::new();
+    // Those left out by each of the options.
+    let (mut small, mut deep, mut late) = (0, 0, 0);
+    let mut pending: Vec<(u32, usize)> = Vec::new();
+    let mut next = Some((None, 0));
+    while let Some((node, depth)) = next {
+        // The children of the last line, or the roots.
+        let mut children: Vec<u32> = match &mut inverted {
+            Some(tree) => tree.children(&shown.view, node).collect(),
+            None => shown.tree.children(node),
+        };
+        if options.depth > 0 && depth >= options.depth {
+            deep += children.len();
+        } else {
+            let total = |node: u32| match &inverted {
+                Some(tree) => tree.total(node),
+                None => shown.tree.total[node as usize],
+            };
+            let count = children.partition_point(|&node| total(node) >= least);
+            small += children.len() - count;
+            children.truncate(count);
+            pending.extend(children.into_iter().rev().map(|child| (child, depth)));
+        }
+        if options.limit > 0 && lines.len() >= options.limit {
+            late = pending.len();
+            break;
+        }
+        next = pending.pop().map(|(node, depth)| {
+            lines.push(match &inverted {
+                Some(tree) => {
+                    let total = tree.total(node);
+                    // Only the first level was running.
+                    let own = if depth == 0 { total } else { 0.0 };
+                    Line { depth, func: tree.func(node), own, total }
+                }
+                None => Line {
+                    depth,
+                    func: shown.view.func(node),
+                    own: shown.tree.own[node as usize],
+                    total: shown.tree.total[node as usize],
+                },
+            });
+            (Some(node), depth + 1)
+        });
+    }
+    if options.input.json {
+        let mut value = json_start("tree", &options.input.file, &shown.profile);
+        value["shown"] = json_shown(&shown);
+        value["inverted"] = json!(options.inverted);
+        let node = |line: &Line| {
+            json!({
+                "depth": line.depth,
+                "name": shown.labels[line.func as usize],
+                "self": line.own,
+                "total": line.total,
+                "totalPercent": shown.percent(line.total),
+            })
+        };
+        // In the order of the text, and flat, as call trees can be very deep.
+        value["nodes"] = lines.iter().map(node).collect();
+        value["omittedSubtrees"] = json!({"byMinPercent": small, "byDepth": deep, "byLimit": late});
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&shown.profile);
+    let order = if options.inverted { ", callers below what they called" } else { "" };
+    writeln!(out, "{}{order}\n", summary(&shown))?;
+    writeln!(out, "{:>10} {:>6}  {:>10}  Function", "Total", "%", "Self")?;
+    for Line { depth, func, own, total } in lines {
+        let own = if own == 0.0 { "-".into() } else { weight_text(own, shown.profile.unit) };
+        writeln!(
+            out,
+            "{:>10} {:>5.1}%  {own:>10}  {}{}",
+            weight_text(total, shown.profile.unit),
+            shown.percent(total),
+            "  ".repeat(depth),
+            shown.labels[func as usize]
+        )?;
+    }
+    let mut notes = Vec::new();
+    if small > 0 {
+        let percent = options.min_percent;
+        notes.push(format!("{small} with less than {percent}% (--min-percent)"));
+    }
+    if deep > 0 {
+        notes.push(format!("{deep} deeper than {} (--depth)", options.depth));
+    }
+    if late > 0 {
+        notes.push(format!("{late} after {} lines (--limit)", options.limit));
+    }
+    if !notes.is_empty() {
+        writeln!(out, "\nSubtrees left out: {}", notes.join(", "))?;
+    }
+    Ok(out)
+}
+
+fn callers(options: &Callers, matches: &ArgMatches) -> Result<String> {
+    let shown = Shown::new(&options.input, &options.samples, &options.stacks, matches)?;
+    let func = find_function(&shown.profile, &shown.labels, &options.function)?;
+    let found = stats::neighbors(&shown.view, &shown.tree, func);
+    if found.total == 0.0 {
+        bail!("{:?} is not in the samples shown", shown.labels[func as usize]);
+    }
+    let callers_count = limited(found.callers.len(), options.limit);
+    let callees_count = limited(found.callees.len(), options.limit);
+    if options.input.json {
+        let mut value = json_start("callers", &options.input.file, &shown.profile);
+        value["shown"] = json_shown(&shown);
+        value["function"] = json_function(&shown, func);
+        value["function"]["self"] = json!(found.own);
+        value["function"]["total"] = json!(found.total);
+        value["function"]["totalPercent"] = json!(shown.percent(found.total));
+        let row = |func: Option<FuncId>, weight: f64| {
+            json!({
+                "name": func.map(|f| &shown.labels[f as usize]),
+                "weight": weight,
+                "percentOfFunction": 100.0 * weight / found.total,
+            })
+        };
+        let callers = &found.callers[..callers_count];
+        value["callers"] = callers.iter().map(|&(f, w)| row(f, w)).collect();
+        let callees = &found.callees[..callees_count];
+        value["callees"] = callees.iter().map(|&(f, w)| row(Some(f), w)).collect();
+        value["omittedCallers"] = json!(found.callers.len() - callers_count);
+        value["omittedCallees"] = json!(found.callees.len() - callees_count);
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&shown.profile);
+    let weight = |weight| weight_text(weight, shown.profile.unit);
+    writeln!(out, "{}\n", summary(&shown))?;
+    writeln!(out, "{:>10} {:>6}  Function", capital(unit_name(shown.profile.unit)), "%")?;
+    let mut row = |part: f64, indent: &str, name: &str| {
+        let percent = 100.0 * part / found.total;
+        writeln!(out, "{:>10} {percent:>5.1}%  {indent}{name}", weight(part)).unwrap();
+    };
+    for &(caller, part) in &found.callers[..callers_count] {
+        row(part, "  ", caller.map_or("(nothing)", |f| &shown.labels[f as usize]));
+    }
+    row(found.total, "", &shown.labels[func as usize]);
+    for &(callee, part) in &found.callees[..callees_count] {
+        row(part, "    ", &shown.labels[callee as usize]);
+    }
+    writeln!(
+        out,
+        "\nCallers are above the function, and what it called below. It was running in {} ({:.1}%).",
+        weight(found.own),
+        100.0 * found.own / found.total
+    )?;
+    let left = [
+        (found.callers.len() - callers_count, "caller"),
+        (found.callees.len() - callees_count, "callee"),
+    ];
+    for (count, what) in left.into_iter().filter(|(count, _)| *count > 0) {
+        writeln!(out, "{} more: use --limit 0 to show all", count_text(count, what))?;
+    }
+    Ok(out)
+}
+
+/// How long a marker lasted, in `profile`, if it has a duration.
+fn duration(profile: &Profile, marker: &Marker) -> f64 {
+    marker.end.unwrap_or(profile.range.end) - marker.start
+}
+
+fn markers(options: &Markers) -> Result<String> {
+    let profile = open(&options.input)?;
+    let selection = Selection::new(&profile, &options.samples)?;
+    if !profile.records_markers && profile.markers.is_empty() {
+        bail!("this profile has no markers, as its format or profiler doesn't record them");
+    }
+    let least = options.min_duration.as_deref().map(parse_time).transpose()?;
+    let shown: Vec<&Marker> = profile
+        .markers
+        .iter()
+        .filter(|m| m.thread.is_none_or(|thread| selection.threads.contains(&thread)))
+        .filter(|m| {
+            let end = m.end.unwrap_or(profile.range.end);
+            selection.range.as_ref().is_none_or(|r| m.start < r.end && end >= r.start)
+        })
+        .filter(|m| least.is_none_or(|least| duration(&profile, m) >= least))
+        .filter(|m| {
+            options.search.as_ref().is_none_or(|search| {
+                let details = m.details.as_deref().unwrap_or("");
+                matches_text(search, &m.name) || matches_text(search, details)
+            })
+        })
+        .collect();
+    let thread = |m: &Marker| m.thread.map(|thread| profile.threads[thread].name.as_str());
+    let mut value = json_start("markers", &options.input.file, &profile);
+    value["shown"] = json_selection(&profile, &selection);
+    value["shown"]["markers"] = json!(shown.len());
+    let mut out = warnings(&profile);
+    let selected = selection_text(&profile, &selection);
+    writeln!(out, "{}, {selected}\n", count_text(shown.len(), "marker"))?;
+    let left;
+    if options.list {
+        let count = limited(shown.len(), options.limit);
+        left = shown.len() - count;
+        let rows = &shown[..count];
+        value["markers"] = rows
+            .iter()
+            .map(|m| {
+                json!({
+                    "name": m.name,
+                    "thread": thread(m),
+                    "startMs": m.start,
+                    "endMs": m.end,
+                    "durationMs": duration(&profile, m),
+                    "details": m.details,
+                })
+            })
+            .collect::<Value>();
+        writeln!(out, "{:>12} {:>12}  Marker", "Start", "Duration")?;
+        for m in rows {
+            let unfinished = if m.end.is_none() { "+" } else { "" };
+            let length = format!("{}{unfinished}", time_text(duration(&profile, m)));
+            write!(out, "{:>12} {length:>12}  {}", time_text(m.start), m.name)?;
+            if let Some(details) = &m.details {
+                write!(out, ": {details}")?;
+            }
+            let shows_thread = selection.threads.len() > 1;
+            if let Some(thread) = thread(m).filter(|_| shows_thread) {
+                write!(out, "  [{thread}]")?;
+            }
+            writeln!(out)?;
+        }
+    } else {
+        let mut names: HashMap<&str, (usize, f64, f64)> = HashMap::new();
+        for m in &shown {
+            let entry = names.entry(&m.name).or_default();
+            let length = duration(&profile, m);
+            *entry = (entry.0 + 1, entry.1 + length, entry.2.max(length));
+        }
+        let mut rows: Vec<_> = names.into_iter().collect();
+        rows.sort_by(|(a, x), (b, y)| y.1.total_cmp(&x.1).then(y.0.cmp(&x.0)).then(a.cmp(b)));
+        let count = limited(rows.len(), options.limit);
+        left = rows.len() - count;
+        value["names"] = rows[..count]
+            .iter()
+            .map(|(name, (count, total, most))| {
+                json!({"name": name, "count": count, "totalMs": total, "maxMs": most})
+            })
+            .collect::<Value>();
+        writeln!(out, "{:>8} {:>12} {:>12}  Marker", "Count", "Total", "Longest")?;
+        for (name, (count, total, most)) in &rows[..count] {
+            writeln!(out, "{count:>8} {:>12} {:>12}  {name}", time_text(*total), time_text(*most))?;
+        }
+    }
+    value["omitted"] = json!(left);
+    if options.input.json {
+        return Ok(json_text(&value));
+    }
+    if left > 0 {
+        writeln!(out, "\n{} more: use --limit 0 to show all", count_text(left, "line"))?;
+    }
+    Ok(out)
+}

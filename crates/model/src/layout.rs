@@ -1,14 +1,15 @@
 //! Boxes of stack charts and flame graphs, and the timeline's CPU usage.
 
 use crate::tree::CallTree;
-use crate::{Profile, StackId, Thread};
+use crate::view::View;
+use crate::{NodeId, Profile, Thread};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span {
     pub start: f64,
     pub end: f64,
-    pub stack: StackId,
+    pub node: NodeId,
 }
 
 /// Rows of boxes, one per stack depth. In each, boxes are in order and don't
@@ -31,38 +32,39 @@ pub struct Visible {
 
 impl Chart {
     /// The calls of a thread over time.
-    pub fn stack_chart(profile: &Profile, thread: &Thread) -> Self {
+    pub fn stack_chart(profile: &Profile, view: &View, thread: &Thread) -> Self {
         let mut rows: Vec<Vec<Span>> = Vec::new();
-        let mut open: Vec<(StackId, f64)> = Vec::new();
+        let mut open: Vec<(NodeId, f64)> = Vec::new();
         let mut path = Vec::new();
         let mut previous = None;
-        let mut close = |open: &mut Vec<(StackId, f64)>, depth: usize, end: f64| {
+        let mut close = |open: &mut Vec<(NodeId, f64)>, depth: usize, end: f64| {
             while open.len() > depth {
-                let (stack, start) = open.pop().unwrap();
+                let (node, start) = open.pop().unwrap();
                 let row = open.len();
                 if rows.len() <= row {
                     rows.resize_with(row + 1, Vec::new);
                 }
-                rows[row].push(Span { start, end, stack });
+                rows[row].push(Span { start, end, node });
             }
         };
-        for (i, &stack) in thread.stacks.iter().enumerate() {
-            if stack == previous {
+        for i in 0..thread.times.len() {
+            let node = view.node(thread.stacks[i]);
+            if node == previous {
                 continue;
             }
             let start = thread.span(i, profile.range.start).start;
-            profile.stacks.path(stack, &mut path);
+            view.nodes.path(node, &mut path);
             let common = open.iter().zip(&path).take_while(|(o, p)| o.0 == **p).count();
             close(&mut open, common, start);
             open.extend(path[common..].iter().map(|&id| (id, start)));
-            previous = stack;
+            previous = node;
         }
         close(&mut open, 0, thread.times.last().copied().unwrap_or(profile.range.start));
         Chart { rows }
     }
 
-    /// A flame graph, whose unit is samples, without the calls that have fewer
-    /// than `least` samples.
+    /// A flame graph, in the unit of the samples, without the calls that have fewer
+    /// than `least`.
     pub fn flame_graph(tree: &CallTree, least: f64) -> Self {
         let mut rows: Vec<Vec<Span>> = Vec::new();
         let mut level = vec![(None, 0.0)];
@@ -70,15 +72,15 @@ impl Chart {
             let mut row = Vec::new();
             let mut next = Vec::new();
             for (parent, mut start) in level {
-                for stack in tree.children(parent) {
-                    let total = tree.total[stack as usize] as f64;
+                for node in tree.children(parent) {
+                    let total = tree.total[node as usize];
                     // The ones after it have even fewer.
                     if total < least {
                         break;
                     }
                     let end = start + total;
-                    row.push(Span { start, end, stack });
-                    next.push((Some(stack), start));
+                    row.push(Span { start, end, node });
+                    next.push((Some(node), start));
                     start = end;
                 }
             }
@@ -155,11 +157,14 @@ fn skip(spans: &[Span], from: usize, time: f64) -> usize {
     low + spans[low..high].partition_point(|s| s.end <= time)
 }
 
-/// How busy a thread was in each of `bins` equal parts of `range`, from 0 to 1.
+/// How much of the time a thread had a stack, in each of `bins` equal parts of `range`, from 0 to 1.
 pub fn activity(profile: &Profile, thread: &Thread, range: &Range<f64>, bins: usize) -> Vec<f32> {
     let mut busy = vec![0f64; bins];
+    if !thread.is_timed() {
+        return vec![0.0; bins];
+    }
     let size = (range.end - range.start) / bins as f64;
-    for i in thread.samples_in(range) {
+    for i in thread.samples_in(Some(range)) {
         if thread.stacks[i].is_none() {
             continue;
         }

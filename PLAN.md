@@ -24,7 +24,8 @@ It shows profiles that other programs record. It does not record them.
 - **Name.** `xprof` is OpenXLA's profiler, which installs a command of that
   name. `vprof` is a Python profiler. `viprof`, `profscope`, `callscope`,
   `proflens` and `profview` were unused on crates.io, npm and PyPI on
-  2026-12-20. Until we choose, crates have generic names (`model`, `gui`).
+  2026-12-20. Until we choose, crates have generic names (`model`, `formats`,
+  `cli`, `gui`), and the command is `prof`.
 - **License.** GPL-3.0-or-later for now, as eprof. Code translated from the
   Firefox Profiler stays under MPL-2.0, which is compatible.
 
@@ -33,9 +34,11 @@ It shows profiles that other programs record. It does not record them.
 ### Core (the `model` crate)
 
 - Tables of functions, frames, stacks and samples, as in the Firefox
-  Profiler's format. Frames keep lines and addresses, and samples can have
-  several weights, such as cycles and page faults.
+  Profiler's format. Frames keep lines and addresses. Samples have one
+  weight: if perf recorded several events, `--event` chooses which to read.
 - Transforms are applied once per unique stack, not once per sample.
+- Inverted trees find callers only when they are shown: whole, they can have as
+  many nodes as the frames of all stacks.
 - The state of a view (thread, time range, filter, transforms, selection) is
   the same in every interface.
 - Layouts of flame graphs, stack charts and timelines are computed here, for
@@ -47,11 +50,12 @@ It shows profiles that other programs record. It does not record them.
 Every command is stateless and takes the same filters. `PROG` stands for the
 name.
 
+    PROG info FILE                         # threads, times, events
     PROG report FILE                       # flat, as perf or sb-sprof
     PROG tree FILE --inverted --thread main --range 1.2s,3s
     PROG callers FILE malloc --drop gc --json
     PROG markers FILE --min-duration 10ms
-    PROG diff OLD NEW
+    PROG diff OLD NEW                      # later
 
 - JSON output has a version.
 - Functions are named, not numbered. Ambiguous names are errors that list the
@@ -106,6 +110,17 @@ pinned, and code that uses it stays in the `gui` crate.
 2. **Core and CLI.** Read files of the Firefox Profiler and samply, `.eprof`,
    `perf script` and folded stacks. Port eprof's tests, and compare results
    with the Firefox Profiler's `profiler-cli`.
+
+   Done on 2026-12-20. On 9 of the Firefox Profiler's test files, samples per
+   function are the same as `profiler-cli`'s in every thread, except that:
+   - we keep apart functions with the same name in different libraries;
+   - its reader of `perf script` drops functions whose names start with a
+     parenthesis, such as `(anonymous namespace)::f`, and we don't;
+   - it removes "non-virtual thunk to" from names, and we don't.
+
+   Not read yet: allocations and counters in Firefox's profiles, and the
+   original places of code with source maps. No profile from samply itself was
+   tried.
 3. **TUI.** Call tree, function list and menus, then flame graph, timeline,
    stack chart and markers.
 4. **GUI.** The views above, over the core that the TUI proved.

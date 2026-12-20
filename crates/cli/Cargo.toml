@@ -1,0 +1,19 @@
+[package]
+name = "cli"
+description = "Text reports of profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Until the program has a name.
+[[bin]]
+name = "prof"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+formats = { path = "../formats" }
+model = { path = "../model" }
+serde_json = "1"

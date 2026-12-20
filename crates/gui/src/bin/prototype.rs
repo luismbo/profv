@@ -9,18 +9,18 @@
 use gpui::{
     App, Bounds, Context, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, TextAlign,
-    TextRun, TitlebarOptions, Window, WindowOptions, canvas, div, fill, font, point, prelude::*, px,
-    rgb, size, uniform_list,
+    TextRun, TitlebarOptions, Window, WindowOptions, canvas, div, fill, font, point, prelude::*,
+    px, rgb, size, uniform_list,
 };
 use gpui_platform::application;
 use model::layout::{Chart, activity};
-use model::tree::{CallTree, Callees};
-use model::{Profile, StackId, synthetic};
+use model::tree::CallTree;
+use model::view::{View, ViewOptions};
+use model::{NodeId, Profile, synthetic};
 use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ROW: f32 = 16.0;
@@ -46,13 +46,8 @@ struct Options {
 
 impl Options {
     fn parse() -> Result<Self, String> {
-        let mut options = Options {
-            samples: 200_000,
-            threads: 4,
-            tab: Tab::Tree,
-            bench: false,
-            frames: 600,
-        };
+        let mut options =
+            Options { samples: 200_000, threads: 4, tab: Tab::Tree, bench: false, frames: 600 };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -98,7 +93,7 @@ struct Bench {
 
 struct Viewer {
     profile: Rc<Profile>,
-    callees: Arc<Callees>,
+    nodes: Rc<View>,
     /// Made when first shown.
     stack_charts: Vec<OnceCell<Rc<Chart>>>,
     activity: Vec<Rc<Vec<f32>>>,
@@ -108,10 +103,10 @@ struct Viewer {
     view: Range<f64>,
     tree: CallTree,
     flame: Rc<Chart>,
-    expanded: HashSet<StackId>,
-    rows: Vec<(StackId, usize)>,
-    selected: Option<StackId>,
-    hovered: Option<StackId>,
+    expanded: HashSet<NodeId>,
+    rows: Vec<(NodeId, usize)>,
+    selected: Option<NodeId>,
+    hovered: Option<NodeId>,
     scroll_y: f32,
     /// Where a selection of time began, and where it is now.
     drag: Option<(f64, f64)>,
@@ -122,22 +117,27 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn new(profile: Profile, options: &Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        profile: Profile,
+        options: &Options,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let started = Instant::now();
         let stack_charts = vec![OnceCell::new(); profile.threads.len()];
-        let callees = Arc::new(Callees::new(&profile.stacks));
+        let nodes = Rc::new(View::new(&profile, &ViewOptions::default()));
         let activity = profile
             .threads
             .iter()
             .map(|t| Rc::new(activity(&profile, t, &profile.range, 2000)))
             .collect();
         let view = profile.range.clone();
-        let tree = CallTree::new(&profile, &callees, &[0], &view);
+        let tree = CallTree::new(&profile, &nodes, &[0], Some(&view));
         let mut viewer = Viewer {
             flame: Rc::default(),
-            callees,
+            nodes,
             profile: Rc::new(profile),
             stack_charts,
             activity,
@@ -189,11 +189,11 @@ impl Viewer {
         if self.tab == Tab::Stack {
             return;
         }
-        self.tree = CallTree::new(&self.profile, &self.callees, &[self.thread], &self.view);
+        self.tree = CallTree::new(&self.profile, &self.nodes, &[self.thread], Some(&self.view));
         if self.tab == Tab::Flame {
             // Leave out what is narrower than half a pixel.
             let width = self.chart_bounds.get().size.width.as_f32().max(1000.0) as f64;
-            let least = self.tree.samples as f64 / width / 2.0;
+            let least = self.tree.weight / width / 2.0;
             self.flame = Rc::new(Chart::flame_graph(&self.tree, least));
         } else {
             self.update_rows();
@@ -210,11 +210,11 @@ impl Viewer {
 
     fn chart(&self) -> (Rc<Chart>, Range<f64>) {
         match self.tab {
-            Tab::Flame => (self.flame.clone(), 0.0..(self.tree.samples as f64).max(1.0)),
+            Tab::Flame => (self.flame.clone(), 0.0..self.tree.weight.max(1.0)),
             _ => {
                 let chart = self.stack_charts[self.thread].get_or_init(|| {
                     let thread = &self.profile.threads[self.thread];
-                    Rc::new(Chart::stack_chart(&self.profile, thread))
+                    Rc::new(Chart::stack_chart(&self.profile, &self.nodes, thread))
                 });
                 (chart.clone(), self.view.clone())
             }
@@ -261,7 +261,7 @@ impl Viewer {
             let x = (e.position.x - bounds.origin.x) / bounds.size.width;
             let y = (e.position.y - bounds.origin.y).as_f32() + self.scroll_y;
             let position = range.start + x as f64 * (range.end - range.start);
-            chart.at((y / ROW) as usize, position).map(|span| span.stack)
+            chart.at((y / ROW) as usize, position).map(|span| span.node)
         } else {
             None
         };
@@ -410,7 +410,7 @@ impl Viewer {
 
     fn render_chart(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (chart, range) = self.chart();
-        let profile = self.profile.clone();
+        let (profile, nodes) = (self.profile.clone(), self.nodes.clone());
         let (hovered, scroll) = (self.hovered, self.scroll_y);
         let shared = self.chart_bounds.clone();
         let timer = self.bench.as_ref().map(|b| (b.paint.clone(), b.drawn.clone()));
@@ -427,7 +427,7 @@ impl Viewer {
                     move |bounds, _, window, cx| {
                         let started = Instant::now();
                         let count = paint_chart(
-                            &profile, &chart, &range, hovered, scroll, bounds, window, cx,
+                            &profile, &nodes, &chart, &range, hovered, scroll, bounds, window, cx,
                         );
                         if let Some((timer, drawn)) = timer {
                             timer.set(started.elapsed());
@@ -449,7 +449,8 @@ impl Viewer {
                     let (stack, depth) = this.rows[i];
                     let total = this.tree.total[stack as usize];
                     let own = this.tree.own[stack as usize];
-                    let func = this.profile.func_of(stack);
+                    let func = this.nodes.func(stack);
+                    let name = this.profile.funcs[func as usize].name.clone();
                     let arrow = match () {
                         _ if !this.tree.has_children(stack) => "",
                         _ if this.expanded.contains(&stack) => "▼",
@@ -462,7 +463,7 @@ impl Viewer {
                     } else {
                         rgb(0xffffff)
                     };
-                    let percent = 100.0 * total as f32 / this.tree.samples.max(1) as f32;
+                    let percent = 100.0 * total / this.tree.weight.max(1.0);
                     let cell = |width: f32, text: String| {
                         div().w(px(width)).flex_none().text_right().child(text)
                     };
@@ -475,17 +476,13 @@ impl Viewer {
                             .bg(background)
                             .child(cell(56.0, format!("{percent:.1}%")))
                             .child(cell(72.0, total.to_string()))
-                            .child(cell(72.0, if own > 0 { own.to_string() } else { "—".into() }))
+                            .child(cell(72.0, if own > 0.0 { own.to_string() } else { "—".into() }))
                             .child(div().w(px(16.0 + 10.0 * depth as f32)).flex_none())
                             .child(div().w(px(14.0)).flex_none().child(arrow))
                             .child(
-                                div()
-                                    .size(px(9.0))
-                                    .mr(px(5.0))
-                                    .flex_none()
-                                    .bg(color(func.category, false)),
+                                div().size(px(9.0)).mr(px(5.0)).flex_none().bg(color(func, false)),
                             )
-                            .child(div().whitespace_nowrap().child(func.name.clone()))
+                            .child(div().whitespace_nowrap().child(name))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected = Some(stack);
                                 if !this.expanded.remove(&stack) {
@@ -506,7 +503,7 @@ impl Viewer {
 
     fn status(&self) -> String {
         let hovered = self.hovered.map(|stack| {
-            let name = &self.profile.func_of(stack).name;
+            let name = &self.profile.funcs[self.nodes.func(stack) as usize].name;
             match self.tab {
                 Tab::Flame => format!("{name}: {} samples", self.tree.total[stack as usize]),
                 _ => name.clone(),
@@ -526,7 +523,8 @@ impl Viewer {
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bench_step(window, cx);
-        let tabs = [(Tab::Tree, "Call Tree"), (Tab::Flame, "Flame Graph"), (Tab::Stack, "Stack Chart")];
+        let tabs =
+            [(Tab::Tree, "Call Tree"), (Tab::Flame, "Flame Graph"), (Tab::Stack, "Stack Chart")];
         div()
             .size_full()
             .flex()
@@ -555,7 +553,9 @@ impl Render for Viewer {
                             .px_3()
                             .pt(px(4.0))
                             .when(tab == self.tab, |tab| {
-                                tab.border_b_2().border_color(rgb(0x0a84ff)).text_color(rgb(0x0060df))
+                                tab.border_b_2()
+                                    .border_color(rgb(0x0a84ff))
+                                    .text_color(rgb(0x0060df))
                             })
                             .child(name)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -604,8 +604,13 @@ impl Bench {
 fn percentiles(name: &str, times: &mut [Duration]) {
     times.sort_unstable();
     let at = |p: usize| times[(times.len() - 1) * p / 100].as_secs_f64() * 1000.0;
-    println!("  {name}: median {:.1} ms, 95% {:.1} ms, 99% {:.1} ms, most {:.1} ms",
-        at(50), at(95), at(99), at(100));
+    println!(
+        "  {name}: median {:.1} ms, 95% {:.1} ms, 99% {:.1} ms, most {:.1} ms",
+        at(50),
+        at(95),
+        at(99),
+        at(100)
+    );
 }
 
 fn boxes_in(chart: &Chart, range: &Range<f64>) -> usize {
@@ -616,7 +621,7 @@ fn boxes_in(chart: &Chart, range: &Range<f64>) -> usize {
 }
 
 /// The colors of categories, alike those of the Firefox Profiler.
-fn color(category: u8, strong: bool) -> Hsla {
+fn color(category: u32, strong: bool) -> Hsla {
     let pale = [0xa0c8f0, 0xf5dd8a, 0xb8e0a0, 0xd8b8ec, 0xf5bd90, 0xc8c8cc];
     let bright = [0x45a1ff, 0xffcb00, 0x70c040, 0xb060e0, 0xff9040, 0x98989c];
     rgb(if strong { bright } else { pale }[category as usize % 6]).into()
@@ -640,9 +645,10 @@ fn text(text: &str, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
 #[allow(clippy::too_many_arguments)]
 fn paint_chart(
     profile: &Profile,
+    nodes: &View,
     chart: &Chart,
     range: &Range<f64>,
-    hovered: Option<StackId>,
+    hovered: Option<NodeId>,
     scroll: f32,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -656,19 +662,19 @@ fn paint_chart(
     for row in first..last.min(chart.rows.len()) {
         let y = bounds.origin.y + px(row as f32 * ROW - scroll);
         for v in chart.visible(row, range, width, 2.0) {
-            let stack = chart.rows[row][v.first].stack;
-            let func = profile.func_of(stack);
+            let stack = chart.rows[row][v.first].node;
+            let func = nodes.func(stack);
             let origin = point(bounds.origin.x + px(v.x), y);
             let gap = if v.width > 3.0 { 1.0 } else { 0.0 };
             let area = Bounds::new(origin, size(px(v.width - gap), px(ROW - 1.0)));
             // Several calls have no one color.
-            let category = if v.count == 1 { func.category } else { 5 };
+            let category = if v.count == 1 { func } else { 5 };
             window.paint_quad(fill(area, color(category, hovered == Some(stack))));
             count += 1;
             // About 6 pixels per character, to leave out what doesn't fit.
             let fits = ((v.width - 6.0) / 6.0).max(0.0) as usize;
             if v.count == 1 && fits >= 3 {
-                let name = &func.name;
+                let name = &profile.funcs[func as usize].name;
                 let label = match name.char_indices().nth(fits) {
                     Some((end, _)) => format!("{}…", &name[..end]),
                     None => name.clone(),

@@ -1,0 +1,207 @@
+use crate::run;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A file that is deleted when it is no longer needed.
+struct File(PathBuf);
+
+impl File {
+    fn new(contents: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("prof-test-{}-{n}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        File(path)
+    }
+
+    /// Run a command, whose first word is followed by the file.
+    fn run(&self, command: &str) -> anyhow::Result<String> {
+        let mut words: Vec<_> = command.split(' ').map(str::to_owned).collect();
+        words.insert(1, self.0.to_str().unwrap().to_owned());
+        words.insert(0, "prof".to_owned());
+        run(words)
+    }
+
+    fn json(&self, command: &str) -> Value {
+        serde_json::from_str(&self.run(&format!("{command} --json")).unwrap()).unwrap()
+    }
+
+    fn error(&self, command: &str) -> String {
+        format!("{:#}", self.run(command).unwrap_err())
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn folded() -> File {
+    File::new("main;parse;read 6\nmain;parse;alloc 2\nmain;alloc 1\nmain;[libc.so.6] 1\n")
+}
+
+fn eprof() -> File {
+    File::new(
+        r#"(:eprof 1 :mode :time :profiling-start 0 :profiling-end 40
+ :functions (("main") ("f") ("g")) :stacks ((0 nil) (1 0) (2 0))
+ :threads ((:name "main" :samples ((1 10) (1 20) (2 30))
+            :markers ((:user "load" 5 25 :details "a.txt") (:user "load" 30 nil)
+                      (:gc "GC" 12 13)))
+           (:name "worker 1" :samples ((2 10)) :markers nil)
+           (:name "worker 2" :samples ((2 10)) :markers nil)))"#,
+    )
+}
+
+#[test]
+fn report_text() {
+    let text = folded().run("report").unwrap();
+    assert_eq!(
+        text,
+        "10 samples, thread \"all\"
+
+      Self      %       Total      %  Function
+         6  60.0%           6  60.0%  read
+         3  30.0%           3  30.0%  alloc
+         1  10.0%           1  10.0%  [libc.so.6]
+         0   0.0%          10 100.0%  main
+         0   0.0%           8  80.0%  parse
+"
+    );
+    let text = folded().run("report --by-total -n 2").unwrap();
+    assert!(text.contains("3 functions more: use --limit 0"), "{text}");
+    assert!(text.find("main").unwrap() < text.find("parse").unwrap());
+}
+
+#[test]
+fn report_json() {
+    let value = folded().json("report --search alloc");
+    assert_eq!((&value["version"], &value["shown"]["weight"]), (&json!(1), &json!(10.0)));
+    let functions = value["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0]["name"], "alloc");
+    assert_eq!(functions[0]["selfPercent"], 30.0);
+}
+
+#[test]
+fn tree_text() {
+    let text = folded().run("tree --min-percent 15").unwrap();
+    assert_eq!(
+        text,
+        "10 samples, thread \"all\"
+
+     Total      %        Self  Function
+        10 100.0%           -  main
+         8  80.0%           -    parse
+         6  60.0%           6      read
+         2  20.0%           2      alloc
+
+Subtrees left out: 2 with less than 15% (--min-percent)
+"
+    );
+    let value = folded().json("tree --inverted --depth 1");
+    assert_eq!(
+        value["nodes"][1],
+        json!({
+        "depth": 0, "name": "alloc", "self": 3.0, "total": 3.0, "totalPercent": 30.0})
+    );
+    assert_eq!(value["omittedSubtrees"]["byDepth"], 4);
+    assert_eq!(folded().json("tree -n 1")["omittedSubtrees"]["byLimit"], 3);
+}
+
+#[test]
+fn transforms_apply_in_order() {
+    let names = |command: &str| -> Vec<String> {
+        let value = folded().json(command);
+        let functions = value["functions"].as_array().unwrap().iter();
+        functions.map(|f| format!("{} {}", f["name"].as_str().unwrap(), f["total"])).collect()
+    };
+    assert_eq!(names("report --focus parse"), ["read 6.0", "alloc 2.0", "parse 8.0"]);
+    assert_eq!(names("report --drop alloc --focus parse"), ["read 6.0", "parse 6.0"]);
+    // Nothing is left to focus on.
+    assert!(names("report --merge parse --focus parse").is_empty());
+    assert_eq!(names("report --focus parse --merge parse"), ["read 6.0", "alloc 2.0"]);
+    assert_eq!(
+        names("report --collapse parse --drop alloc"),
+        ["parse 8.0", "[libc.so.6] 1.0", "main 9.0"]
+    );
+    assert_eq!(names("report --filter LIBC"), ["[libc.so.6] 1.0", "main 1.0"]);
+    assert_eq!(names("report --collapse-group libc.so.6 --search libc"), ["libc.so.6 1.0"]);
+}
+
+#[test]
+fn callers() {
+    let value = folded().json("callers alloc");
+    assert_eq!(value["function"]["total"], 3.0);
+    let callers = value["callers"].as_array().unwrap();
+    assert_eq!(callers[0]["name"], "parse");
+    assert_eq!((&callers[0]["weight"], &callers[1]["weight"]), (&json!(2.0), &json!(1.0)));
+    let text = folded().run("callers parse").unwrap();
+    assert!(text.contains("         8 100.0%    main\n         8 100.0%  parse\n"), "{text}");
+    assert!(text.contains("running in 0 (0.0%)"), "{text}");
+}
+
+#[test]
+fn wrong_names_say_what_there_is() {
+    let file = folded();
+    assert_eq!(file.error("callers pars"), "there is no function \"pars\", but there is \"parse\"");
+    assert_eq!(file.error("report --drop nope"), "there is no function \"nope\"");
+    assert!(file.error("report --thread x").contains("only \"all\""));
+    assert!(file.error("report --range 1,2").contains("no ranges"));
+    assert!(file.error("report --event x").contains("no events"));
+    assert!(file.error("markers").contains("no markers"));
+    assert!(file.error("callers read --drop read").contains("not in the samples shown"));
+    let many = File::new("main (a.py:1);main (b.py:2) 3\n");
+    let error = many.error("callers main");
+    assert!(
+        error.contains("2 functions \"main\": \"main (a.py:1)\", \"main (b.py:2)\""),
+        "{error}"
+    );
+    assert!(File::new("nothing here").error("info").contains("unknown format"));
+}
+
+#[test]
+fn threads_and_ranges() {
+    let file = eprof();
+    let weight = |options: &str| file.json(&format!("report{options}"))["shown"]["weight"].clone();
+    assert_eq!(weight(""), 5.0);
+    assert_eq!(weight(" --thread main"), 3.0);
+    assert_eq!(weight(" --thread WORKER"), 2.0);
+    assert_eq!(weight(" --thread main --range 10ms,20ms"), 1.0);
+    assert_eq!(weight(" --thread main --range 0.015,"), 2.0);
+    assert!(file.error("report --range 5s,1s").contains("empty"));
+    assert!(file.error("report --range 5x,9").contains("not a time"));
+    let text = file.run("report --thread worker --range ,10ms").unwrap();
+    assert!(text.starts_with("2 of 5 samples, 2 of 3 threads, 0.0 ms to 10.0 ms\n"), "{text}");
+}
+
+#[test]
+fn markers() {
+    let file = eprof();
+    let value = file.json("markers");
+    assert_eq!(
+        value["names"][0],
+        json!({
+        "name": "load", "count": 2, "totalMs": 30.0, "maxMs": 20.0})
+    );
+    let count = |options: &str| file.json(&format!("markers{options}"))["shown"]["markers"].clone();
+    assert_eq!(count(""), 3);
+    assert_eq!(count(" --min-duration 10ms"), 2);
+    assert_eq!(count(" --search txt"), 1);
+    assert_eq!(count(" --range 12ms,14ms"), 2);
+    assert_eq!(count(" --thread worker"), 0);
+    let text = file.run("markers --list").unwrap();
+    assert!(text.contains("5.0 ms      20.0 ms  load: a.txt  [main]"), "{text}");
+    assert!(text.contains("10.0 ms+  load"), "{text}");
+}
+
+#[test]
+fn info() {
+    let file = eprof();
+    let value = file.json("info");
+    assert_eq!((&value["durationMs"], &value["mode"]), (&json!(40.0), &json!("time")));
+    assert_eq!(value["threads"][0]["markers"], 3);
+    let text = file.run("info").unwrap();
+    assert!(text.contains("           3        3  main\n"), "{text}");
+}

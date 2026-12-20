@@ -1,6 +1,6 @@
 //! Made-up profiles, always the same for the same arguments, to test with.
 
-use crate::{Func, FuncId, Profile, Stack, Thread};
+use crate::{Frame, Func, FuncId, Profile, Thread};
 
 struct Random(u64);
 
@@ -30,8 +30,10 @@ pub fn profile(threads: usize, samples: usize) -> Profile {
         let noun = nouns[i / verbs.len() % nouns.len()];
         profile.funcs.push(Func {
             name: format!("{verb}_{noun}_{i}"),
-            category: (i % 6) as u8,
+            group: Some(noun.to_owned()),
+            ..Func::default()
         });
+        profile.frames.push(Frame { func: i as FuncId, ..Frame::default() });
     }
     for t in 0..threads {
         let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ (t as u64 + 1));
@@ -62,12 +64,12 @@ pub fn profile(threads: usize, samples: usize) -> Profile {
                 let (prefix, func): (_, FuncId) = match stack.last() {
                     None => (None, t as FuncId % FUNCS),
                     Some(&prefix) => {
-                        let caller = profile.stacks.get(prefix).func;
+                        let caller = profile.stacks.get(prefix).item;
                         // Each function calls only a few others.
                         (Some(prefix), (caller * 7 + 1 + random.below(3) as u32) % FUNCS)
                     }
                 };
-                stack.push(profile.stacks.intern(Stack { prefix, func }));
+                stack.push(profile.stacks.intern(prefix, func));
             }
             thread.stacks.push(stack.last().copied());
         }

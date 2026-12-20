@@ -1,0 +1,947 @@
+//! Profiles saved by the Firefox Profiler, samply and others, in JSON.
+//!
+//! This is the "processed" format, described in the Firefox Profiler's
+//! repository, in docs-developer/CHANGELOG-formats.md and
+//! src/types/profile.ts. Files stay in the version that wrote them, so this
+//! reads all versions, up to 79, by looking at which columns the tables have:
+//!
+//! - Each thread had its own tables and strings. Strings (version 56), then
+//!   the others (60) moved to a shared place.
+//! - In the stack table, prefixes became relative, with 0 for none (66).
+//! - In the frame and function tables, null became a number without meaning,
+//!   with a column of flags that tells (71, 75).
+//! - Functions had file names, and now indices of a table of sources (58).
+//! - Samples can have the time since the previous one instead (50).
+//! - Markers had only one time (before 29), and now a start and an end.
+//!
+//! Not read: allocations, counters, screenshots, and the original places of
+//! code with source maps. The format that Firefox itself writes, "Gecko
+//! profiles", is another.
+
+use crate::builder::{Builder, bytes_text};
+use anyhow::{Context, Result, bail};
+use model::{Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, StackId, Thread, Unit};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::Value;
+use std::collections::HashMap;
+
+const VERSION: u32 = 79;
+
+type Column<T> = Option<Vec<Option<T>>>;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Probe {
+    meta: Option<Value>,
+    /// Their contents don't matter yet.
+    threads: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Deserialize)]
+struct Root {
+    meta: Meta,
+    #[serde(default)]
+    shared: Option<Part>,
+    threads: Vec<Part>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Meta {
+    interval: Option<f64>,
+    start_time: Option<f64>,
+    profiling_start_time: Option<f64>,
+    profiling_end_time: Option<f64>,
+    product: Option<String>,
+    preprocessed_profile_version: Option<u32>,
+    categories: Option<Vec<Category>>,
+    marker_schema: Option<Vec<Schema>>,
+    sample_units: Option<SampleUnits>,
+}
+
+#[derive(Deserialize)]
+struct Category {
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SampleUnits {
+    #[serde(rename = "threadCPUDelta")]
+    thread_cpu_delta: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Schema {
+    name: String,
+    table_label: Option<String>,
+    chart_label: Option<String>,
+    fields: Option<Vec<Field>>,
+    data: Option<Vec<Field>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Field {
+    key: Option<String>,
+    /// Usually a string.
+    format: Option<Value>,
+}
+
+/// A thread, or the tables that threads share.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Part {
+    name: Option<String>,
+    process_name: Option<String>,
+    pid: Option<Value>,
+    tid: Option<Value>,
+    samples: Samples,
+    markers: Markers,
+    string_array: Option<Vec<String>>,
+    string_table: Option<Vec<String>>,
+    sources: Option<Sources>,
+    stack_table: Option<StackTable>,
+    frame_table: FrameTable,
+    func_table: FuncTable,
+    resource_table: ResourceTable,
+}
+
+impl Part {
+    fn strings(&self) -> Option<&[String]> {
+        self.string_array.as_deref().or(self.string_table.as_deref())
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Samples {
+    stack: Column<i64>,
+    time: Column<f64>,
+    time_deltas: Column<f64>,
+    weight: Column<f64>,
+    weight_type: Option<String>,
+    #[serde(rename = "threadCPUDelta")]
+    thread_cpu_delta: Column<f64>,
+    /// Only in the format of Firefox itself.
+    schema: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Markers {
+    name: Column<i64>,
+    start_time: Column<f64>,
+    end_time: Column<f64>,
+    time: Column<f64>,
+    phase: Column<i64>,
+    data: Column<Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Sources {
+    filename: Column<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct StackTable {
+    frame: Vec<usize>,
+    prefix: Column<i64>,
+    prefix_offset: Column<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FrameTable {
+    flags: Column<i64>,
+    func: Vec<usize>,
+    category: Column<i64>,
+    line: Column<i64>,
+    address: Column<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct FuncTable {
+    flags: Column<i64>,
+    name: Vec<i64>,
+    #[serde(rename = "isJS")]
+    is_js: Column<bool>,
+    resource: Column<i64>,
+    source: Column<i64>,
+    file_name: Column<i64>,
+    line_number: Column<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ResourceTable {
+    name: Column<i64>,
+}
+
+fn at<T: Clone>(column: &Column<T>, index: usize) -> Option<T> {
+    column.as_ref()?.get(index)?.clone()
+}
+
+/// The element of `column` at `index`, which is missing if it is negative.
+fn at_index<T: Clone>(column: &Column<T>, index: Option<i64>) -> Option<T> {
+    at(column, usize::try_from(index?).ok()?)
+}
+
+/// As `at`, but if there is a column of flags, those without `flag` have no
+/// value.
+fn flagged(column: &Column<i64>, flags: &Column<i64>, index: usize, flag: i64) -> Option<i64> {
+    let has = flags.is_none() || at(flags, index).is_some_and(|flags| flags & flag != 0);
+    if has { at(column, index) } else { None }
+}
+
+fn string(strings: &[String], index: Option<i64>) -> Option<&str> {
+    strings.get(usize::try_from(index?).ok()?).map(String::as_str)
+}
+
+/// The kinds of the categories in `meta`, if eprof wrote the profile.
+fn eprof_kinds(meta: &Meta) -> Option<Vec<Kind>> {
+    let names: Vec<_> = meta.categories.iter().flatten().map(|c| c.name.as_str()).collect();
+    if !names.contains(&"Lisp") || !names.contains(&"Assembly") {
+        return None;
+    }
+    let kind = |name: &&str| match *name {
+        "Lisp" | "Emacs Lisp" | "Code" => Some(Kind::Code),
+        "Foreign" => Some(Kind::Foreign),
+        "Assembly" => Some(Kind::Assembly),
+        "GC" => Some(Kind::Gc),
+        "Other" => Some(Kind::Unknown),
+        _ => None,
+    };
+    names.iter().map(kind).collect()
+}
+
+/// What is known of the profile's functions from the rest of it.
+struct Origin<'a> {
+    meta: &'a Meta,
+    kinds: Option<Vec<Kind>>,
+    has_scripts: bool,
+}
+
+/// Maps the stacks of some tables to those of the profile, as needed.
+struct Mapper<'a> {
+    tables: &'a Part,
+    strings: &'a [String],
+    sources: Option<&'a Sources>,
+    funcs: Vec<Option<FuncId>>,
+    stacks: Vec<Option<StackId>>,
+}
+
+fn is_script(funcs: &FuncTable, func: usize) -> bool {
+    match &funcs.flags {
+        Some(_) => at(&funcs.flags, func).is_some_and(|flags| flags & 1 != 0),
+        None => at(&funcs.is_js, func).unwrap_or(false),
+    }
+}
+
+impl<'a> Mapper<'a> {
+    fn new(tables: &'a Part, strings: &'a [String], sources: Option<&'a Sources>) -> Self {
+        let stacks = tables.stack_table.as_ref().map_or(0, |t| t.frame.len());
+        Mapper {
+            tables,
+            strings,
+            sources,
+            funcs: vec![None; tables.func_table.name.len()],
+            stacks: vec![None; stacks],
+        }
+    }
+
+    fn func(&mut self, builder: &mut Builder, context: &Origin, frame: usize) -> Result<FuncId> {
+        let (frames, funcs) = (&self.tables.frame_table, &self.tables.func_table);
+        let index = *frames.func.get(frame).context("a stack has no frame")?;
+        if let Some(id) = *self.funcs.get(index).context("a frame has no function")? {
+            return Ok(id);
+        }
+        let name = string(self.strings, Some(funcs.name[index])).unwrap_or("[unknown]");
+        let resource = flagged(&funcs.resource, &funcs.flags, index, 4);
+        let group = at_index(&self.tables.resource_table.name, resource);
+        let file = if funcs.source.is_some() {
+            let source = flagged(&funcs.source, &funcs.flags, index, 8);
+            self.sources.and_then(|sources| at_index(&sources.filename, source))
+        } else {
+            at(&funcs.file_name, index)
+        };
+        let category = flagged(&frames.category, &frames.flags, frame, 4);
+        let category = category.and_then(|category| usize::try_from(category).ok());
+        let is_address = |name: &str| {
+            let digits = name.strip_prefix("0x").unwrap_or("");
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        let category_name = category
+            .and_then(|i| context.meta.categories.as_ref()?.get(i))
+            .map_or("", |category| &category.name);
+        let kind = if let Some(kinds) = &context.kinds {
+            category.and_then(|i| kinds.get(i)).copied().unwrap_or(Kind::Unknown)
+        } else if is_script(funcs, index) {
+            Kind::Code
+        } else if is_address(name) {
+            Kind::Unknown
+        } else if category_name == "Kernel" || context.has_scripts {
+            // Set apart what runs the scripts.
+            Kind::Foreign
+        } else {
+            Kind::Code
+        };
+        let line = flagged(&funcs.line_number, &funcs.flags, index, 16);
+        let func = builder.func(Func {
+            name: name.to_owned(),
+            kind,
+            group: string(self.strings, group).map(str::to_owned),
+            file: string(self.strings, file).filter(|f| !f.is_empty()).map(str::to_owned),
+            line: line.and_then(|line| u32::try_from(line).ok()),
+        });
+        self.funcs[index] = Some(func);
+        Ok(func)
+    }
+
+    fn prefix(&self, stack: usize) -> Result<Option<usize>> {
+        let table = self.tables.stack_table.as_ref().unwrap();
+        let prefix = if table.prefix_offset.is_some() {
+            let offset = at(&table.prefix_offset, stack).filter(|&offset| offset > 0);
+            offset.map(|offset| stack as i64 - offset)
+        } else {
+            at(&table.prefix, stack)
+        };
+        let Some(prefix) = prefix else { return Ok(None) };
+        match usize::try_from(prefix) {
+            Ok(prefix) if prefix < self.stacks.len() => Ok(Some(prefix)),
+            _ => bail!("stack {stack} has a prefix that isn't there"),
+        }
+    }
+
+    fn stack(&mut self, builder: &mut Builder, context: &Origin, stack: i64) -> Result<StackId> {
+        let stack = usize::try_from(stack).ok().filter(|&s| s < self.stacks.len());
+        let stack = stack.context("a sample has a stack that isn't there")?;
+        // Its callers come first.
+        let mut todo = Vec::new();
+        let mut next = Some(stack);
+        while let Some(id) = next.filter(|&id| self.stacks[id].is_none()) {
+            if todo.len() > self.stacks.len() {
+                bail!("stack {stack} calls itself");
+            }
+            todo.push(id);
+            next = self.prefix(id)?;
+        }
+        while let Some(id) = todo.pop() {
+            let prefix = self.prefix(id)?.and_then(|prefix| self.stacks[prefix]);
+            let frame = self.tables.stack_table.as_ref().unwrap().frame[id];
+            let func = self.func(builder, context, frame)?;
+            let frames = &self.tables.frame_table;
+            let line = flagged(&frames.line, &frames.flags, frame, 16);
+            let address = flagged(&frames.address, &frames.flags, frame, 2);
+            let frame = Frame {
+                func,
+                line: line.and_then(|line| u32::try_from(line).ok()),
+                address: address.and_then(|address| u64::try_from(address).ok()),
+            };
+            self.stacks[id] = Some(builder.stack(prefix, frame));
+        }
+        Ok(self.stacks[stack].unwrap())
+    }
+}
+
+/// `value` of a marker's field, in `format`, as text.
+fn field_text(value: &Value, format: &str, strings: &[String]) -> String {
+    match (value, format) {
+        (Value::Number(n), "unique-string" | "flow-id" | "terminating-flow-id") => {
+            string(strings, n.as_i64()).unwrap_or("").to_owned()
+        }
+        (Value::Number(n), "bytes") => bytes_text(n.as_f64().unwrap_or(0.0)),
+        (Value::Number(n), "duration" | "time" | "milliseconds") => {
+            format!("{:.3} ms", n.as_f64().unwrap_or(0.0))
+        }
+        (Value::Number(n), _) => n.to_string(),
+        (Value::String(s), _) => s.clone(),
+        (Value::Bool(b), _) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// `label`, of a schema, with the fields of a marker in place of their names.
+fn fill_label(
+    label: &str,
+    name: &str,
+    data: &Value,
+    schema: &Schema,
+    strings: &[String],
+) -> String {
+    let mut result = String::new();
+    let mut rest = label;
+    while let Some((before, after)) = rest.split_once("{marker.") {
+        let Some((path, after)) = after.split_once('}') else { break };
+        result.push_str(before);
+        if path == "name" {
+            result.push_str(name);
+        } else if let Some(key) = path.strip_prefix("data.") {
+            let mut fields = schema.fields.iter().chain(&schema.data).flatten();
+            let field = fields.find(|field| field.key.as_deref() == Some(key));
+            let format = field.and_then(|f| f.format.as_ref()).and_then(Value::as_str);
+            result.push_str(&field_text(&data[key], format.unwrap_or(""), strings));
+        }
+        rest = after;
+    }
+    result.push_str(rest);
+    result
+}
+
+/// What marker `name` with `data` says, besides its name.
+fn marker_details(
+    name: &str,
+    data: &Value,
+    schemas: &HashMap<&str, &Schema>,
+    strings: &[String],
+) -> Option<String> {
+    let schema = data["type"].as_str().and_then(|kind| schemas.get(kind));
+    let label = schema.and_then(|s| s.table_label.as_ref().or(s.chart_label.as_ref()));
+    let text = match label {
+        Some(label) => fill_label(label, name, data, schema.unwrap(), strings),
+        // A Text marker, from before they had schemas.
+        None => data["name"].as_str()?.to_owned(),
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = match text.strip_prefix(name) {
+        Some("") => "",
+        Some(rest) => [" - ", " — ", ": "]
+            .iter()
+            .find_map(|separator| rest.strip_prefix(separator))
+            .unwrap_or(&text),
+        None => &text,
+    };
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// When marker `i` starts, in the time of the file.
+fn marker_start(markers: &Markers, i: usize) -> Option<f64> {
+    // Before version 29, only data could have an end.
+    let data = if markers.phase.is_none() { at(&markers.data, i) } else { None };
+    data.and_then(|data| data["startTime"].as_f64())
+        .or_else(|| at(&markers.start_time, i))
+        .or_else(|| at(&markers.time, i))
+}
+
+fn read_markers(
+    markers: &Markers,
+    thread: usize,
+    base: f64,
+    strings: &[String],
+    schemas: &HashMap<&str, &Schema>,
+    by_eprof: bool,
+) -> Vec<Marker> {
+    let mut result: Vec<Marker> = Vec::new();
+    let mut open: HashMap<String, Vec<usize>> = HashMap::new();
+    let relative = |time: f64| (time - base).max(0.0);
+    for i in 0..markers.name.as_ref().map_or(0, Vec::len) {
+        let data = at(&markers.data, i).unwrap_or(Value::Null);
+        let mut name = string(strings, at(&markers.name, i)).unwrap_or("?").to_owned();
+        let data_end = data["endTime"].as_f64();
+        let (phase, end) = match &markers.phase {
+            Some(_) => (at(&markers.phase, i).unwrap_or(0), at(&markers.end_time, i)),
+            None => (data_end.is_some() as i64, data_end),
+        };
+        let start = marker_start(markers, i).map(relative);
+        let end = end.map(relative);
+        if data["type"] == "UserTiming"
+            && let Some(own_name) = data["name"].as_str()
+        {
+            name = own_name.to_owned();
+        }
+        if phase == 3 {
+            // The end of one that began before, maybe before profiling.
+            let Some(end) = end else { continue };
+            if let Some(begun) = open.get_mut(&name).and_then(Vec::pop) {
+                result[begun].end = Some(end.max(result[begun].start));
+                continue;
+            }
+            let thread = Some(thread);
+            let (kind, start, end) = (MarkerKind::User, 0.0, Some(end));
+            result.push(Marker { kind, thread, name, start, end, details: None });
+            continue;
+        }
+        let Some(start) = start else { continue };
+        // eprof's stopped every thread, and are in all of them.
+        let gc = by_eprof && data["type"] == "GC";
+        let details = if gc {
+            data["details"].as_str().map(str::to_owned)
+        } else {
+            marker_details(&name, &data, schemas, strings)
+        };
+        let end = match phase {
+            1 => Some(end.unwrap_or(start).max(start)),
+            2 => None,
+            _ => Some(start),
+        };
+        if phase == 2 {
+            open.entry(name.clone()).or_default().push(result.len());
+        }
+        result.push(Marker {
+            kind: if gc { MarkerKind::Gc } else { MarkerKind::User },
+            thread: (!gc).then_some(thread),
+            name,
+            start,
+            end,
+            details,
+        });
+    }
+    result
+}
+
+fn id_text(value: &Option<Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Names for `threads`, all different, with that of the process if there are
+/// many.
+fn thread_names(threads: &[&Part]) -> Vec<String> {
+    let pids: Vec<_> = threads.iter().map(|t| id_text(&t.pid).unwrap_or_default()).collect();
+    let many = pids.iter().any(|pid| *pid != pids[0]);
+    let names: Vec<_> = threads
+        .iter()
+        .zip(&pids)
+        .map(|(thread, pid)| {
+            let name = thread.name.as_deref().unwrap_or("?");
+            match thread.process_name.as_deref().filter(|process| !process.is_empty()) {
+                _ if !many => name.to_owned(),
+                Some(process) => format!("{name} ({process} {pid})"),
+                None => format!("{name} ({pid})"),
+            }
+        })
+        .collect();
+    let repeated = |name| names.iter().filter(|other| *other == name).count() > 1;
+    let with_id = names.iter().enumerate().map(|(i, name)| {
+        let id = id_text(&threads[i].tid).unwrap_or_else(|| format!("#{}", i + 1));
+        if repeated(name) { format!("{name} {id}") } else { name.clone() }
+    });
+    crate::builder::unique(with_id.collect())
+}
+
+/// The times of `samples`, in the time of the file.
+fn sample_times(samples: &Samples) -> Vec<Option<f64>> {
+    if let Some(times) = &samples.time {
+        return times.clone();
+    }
+    let mut time = 0.0;
+    let deltas = samples.time_deltas.iter().flatten();
+    deltas
+        .map(|delta| {
+            time += delta.unwrap_or(0.0);
+            Some(time)
+        })
+        .collect()
+}
+
+/// What was sampled, from the wall and CPU time between samples.
+fn guess_mode(meta: &Meta, threads: &[Thread]) -> Mode {
+    // Idle threads are sampled too.
+    if meta.product.as_ref().is_some_and(|product| product.starts_with("Firefox")) {
+        return Mode::Time;
+    }
+    let interval = meta.interval.unwrap_or(1.0);
+    let (mut known, mut waiting) = (0, 0);
+    for thread in threads {
+        for (i, times) in thread.times.windows(2).enumerate() {
+            if let Some(Some(cpu)) = thread.cpu.get(i + 1) {
+                let gap = times[1] - times[0];
+                known += 1;
+                waiting += (gap <= 3.0 * interval && *cpu < 0.5 * gap) as usize;
+            }
+        }
+    }
+    match known {
+        0 => Mode::Unknown,
+        _ if waiting * 10 > known => Mode::Time,
+        _ => Mode::Cpu,
+    }
+}
+
+fn convert(root: &Root) -> Result<Profile> {
+    let meta = &root.meta;
+    let has_stacks = |t: &Part| t.samples.stack.iter().flatten().any(Option::is_some);
+    let has_markers = |t: &Part| t.markers.name.as_ref().is_some_and(|names| !names.is_empty());
+    let threads: Vec<&Part> =
+        root.threads.iter().filter(|t| has_stacks(t) || has_markers(t)).collect();
+    let shared = root.shared.as_ref();
+    let shares_stacks = shared.is_some_and(|shared| shared.stack_table.is_some());
+    let scripts =
+        |part: &Part| (0..part.func_table.name.len()).any(|func| is_script(&part.func_table, func));
+    let context = Origin {
+        meta,
+        kinds: eprof_kinds(meta),
+        has_scripts: shared.into_iter().chain(threads.iter().copied()).any(scripts),
+    };
+    let by_eprof = context.kinds.is_some();
+    let schemas: HashMap<&str, &Schema> =
+        meta.marker_schema.iter().flatten().map(|schema| (schema.name.as_str(), schema)).collect();
+
+    // Time counts from when profiling started, or from the first sample or
+    // marker. The Firefox Profiler ignores the start without the end.
+    let least = |times: &mut dyn Iterator<Item = f64>| times.reduce(f64::min);
+    let times: Vec<_> = threads.iter().map(|t| sample_times(&t.samples)).collect();
+    let first_sample = least(&mut times.iter().filter_map(|times| *times.first()?));
+    let known = meta.profiling_start_time.zip(meta.profiling_end_time);
+    let first_marker = least(&mut threads.iter().flat_map(|thread| {
+        let markers = &thread.markers;
+        let count = markers.name.as_ref().map_or(0, Vec::len);
+        // Those of phase 3 only have an end.
+        (0..count)
+            .filter(|&i| at(&markers.phase, i) != Some(3))
+            .filter_map(|i| marker_start(markers, i))
+    }));
+    let start = known.map(|(start, _)| start).or(first_marker);
+    let base = least(&mut [first_sample, start].into_iter().flatten()).unwrap_or(0.0);
+
+    let mut builder = Builder::default();
+    let unit = meta.sample_units.as_ref().and_then(|units| units.thread_cpu_delta.as_deref());
+    let cpu_scale = match unit {
+        Some("µs" | "us") => Some(1e-3),
+        Some("ns") => Some(1e-6),
+        _ => None,
+    };
+    let mut shared_mapper = None;
+    let mut timed = true;
+    let mut unit: Option<Unit> = None;
+    for (index, ((part, name), times)) in
+        threads.iter().zip(thread_names(&threads)).zip(&times).enumerate()
+    {
+        let strings = shared.and_then(Part::strings).or(part.strings()).unwrap_or(&[]);
+        let mut own_mapper;
+        let mapper = if shares_stacks {
+            let shared = shared.unwrap();
+            shared_mapper
+                .get_or_insert_with(|| Mapper::new(shared, strings, shared.sources.as_ref()))
+        } else {
+            own_mapper = Mapper::new(part, strings, shared.and_then(|s| s.sources.as_ref()));
+            &mut own_mapper
+        };
+        let samples = &part.samples;
+        if has_stacks(part) {
+            let own_unit = match samples.weight_type.as_deref() {
+                Some("bytes") => Unit::Bytes,
+                Some("tracing-ms") => Unit::Milliseconds,
+                _ => Unit::Samples,
+            };
+            if *unit.get_or_insert(own_unit) != own_unit {
+                bail!("its threads have samples in different units");
+            }
+        }
+        let mut thread = Thread {
+            name,
+            process: part.process_name.clone(),
+            pid: id_text(&part.pid),
+            tid: id_text(&part.tid),
+            ..Thread::default()
+        };
+        for (i, &stack) in samples.stack.iter().flatten().enumerate() {
+            let stack = match stack {
+                Some(stack) => Some(mapper.stack(&mut builder, &context, stack)?),
+                None => None,
+            };
+            thread.stacks.push(stack);
+            if samples.weight.is_some() {
+                let weight = at(&samples.weight, i).unwrap_or(0.0);
+                if weight < 0.0 {
+                    bail!("it compares two profiles, which can't be shown");
+                }
+                thread.weights.push(weight);
+            }
+            match times.get(i).copied().flatten() {
+                Some(time) => thread.times.push(time - base),
+                None => timed = false,
+            }
+            if let Some(scale) = cpu_scale.filter(|_| samples.thread_cpu_delta.is_some()) {
+                thread.cpu.push(at(&samples.thread_cpu_delta, i).map(|delta| delta * scale));
+            }
+        }
+        builder.profile.threads.push(thread);
+        builder.profile.markers.extend(read_markers(
+            &part.markers,
+            index,
+            base,
+            strings,
+            &schemas,
+            by_eprof,
+        ));
+    }
+    if by_eprof {
+        // Those that stopped every thread are in all of them.
+        let mut seen: Vec<Marker> = Vec::new();
+        builder.profile.markers.retain(|marker| {
+            let new = marker.kind != MarkerKind::Gc || !seen.contains(marker);
+            if new && marker.kind == MarkerKind::Gc {
+                seen.push(marker.clone());
+            }
+            new
+        });
+    }
+
+    let profile = &mut builder.profile;
+    profile.format = "Firefox Profiler";
+    profile.product = meta.product.clone();
+    profile.unit = unit.unwrap_or_default();
+    profile.interval = meta.interval.filter(|&interval| interval > 0.0);
+    profile.start_time = meta.start_time.filter(|&start| start > 0.0).map(|start| start + base);
+    profile.group_label = if by_eprof { "group" } else { "resource" }.into();
+    if let Some(version) = meta.preprocessed_profile_version.filter(|&version| version > VERSION) {
+        let warning =
+            format!("version {version} of the format is newer than {VERSION}, the last known");
+        profile.warnings.push(warning);
+    }
+    // The times of a profile of bytes are those of allocations, not of regular
+    // samples, which is what the views of time need.
+    if profile.unit == Unit::Bytes {
+        timed = false;
+        profile.mode = Mode::Alloc;
+    } else if timed {
+        profile.mode = guess_mode(meta, &profile.threads);
+    }
+    profile.records_markers = timed;
+    if !timed {
+        profile.threads.iter_mut().for_each(|thread| thread.times.clear());
+        profile.markers.clear();
+    }
+    let mut profile = builder.finish()?;
+    if timed {
+        profile.range.start = 0.0;
+        if let Some((_, end)) = known {
+            profile.range.end = profile.range.end.max(end - base);
+        }
+    }
+    Ok(profile)
+}
+
+pub fn read(text: &str) -> Result<Option<Profile>> {
+    if !text.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+    let Ok(Probe { meta: Some(meta), threads: Some(_) }) = serde_json::from_str(text) else {
+        return Ok(None);
+    };
+    if !meta.is_object() {
+        return Ok(None);
+    }
+    let gecko = "it is as Firefox itself wrote it: open it in the Firefox Profiler, and save it \
+                 from there";
+    if meta["preprocessedProfileVersion"].is_null() && text.contains("\"schema\"") {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Raw {
+            threads: Vec<RawThread>,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct RawThread {
+            samples: Value,
+        }
+        let raw: Raw = serde_json::from_str(text).unwrap_or_default();
+        if raw.threads.first().is_some_and(|thread| !thread.samples["schema"].is_null()) {
+            bail!(gecko);
+        }
+    }
+    let root: Root = serde_json::from_str(text)
+        .context("it looks like a profile of the Firefox Profiler, but can't be read")?;
+    if root.threads.iter().any(|thread| thread.samples.schema.is_some()) {
+        bail!(gecko);
+    }
+    convert(&root).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD: &str = include_str!("../tests/firefox-old.json");
+    const NEW: &str = include_str!("../tests/firefox-new.json");
+
+    fn read_ok(text: &str) -> Profile {
+        read(text).unwrap().unwrap()
+    }
+
+    /// The thread, time, weight and functions of each sample with a stack.
+    fn rows(profile: &Profile) -> Vec<(String, f64, f64, String)> {
+        let mut rows = Vec::new();
+        for thread in &profile.threads {
+            for (i, stack) in thread.stacks.iter().enumerate() {
+                let Some(stack) = stack else { continue };
+                let frames = profile.stacks.items(*stack).into_iter();
+                let names =
+                    frames.map(|f| &*profile.funcs[profile.frames[f as usize].func as usize].name);
+                let time = thread.times.get(i).copied().unwrap_or(-1.0);
+                let names = names.collect::<Vec<_>>().join(";");
+                rows.push((thread.name.clone(), time, thread.weight(i), names));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn versions_say_the_same() {
+        let (old, new) = (read_ok(OLD), read_ok(NEW));
+        assert_eq!(rows(&old), rows(&new));
+        assert_eq!(old.funcs, new.funcs);
+        assert_eq!(old.markers, new.markers);
+        assert_eq!((old.start_time, old.range.clone()), (new.start_time, new.range.clone()));
+        let row = |thread: &str, time, stack: &str| (thread.into(), time, 1.0, stack.into());
+        assert_eq!(
+            rows(&new),
+            [
+                row("main (app 10)", 0.0, "start;work"),
+                row("main (app 10)", 1.0, "start;work2"),
+                row("main (app 10)", 3.0, "start;work2"),
+                row("other (child 11)", 2.25, "start"),
+            ]
+        );
+        assert_eq!(new.threads[0].stacks[2], None);
+        let markers: Vec<_> = new
+            .markers
+            .iter()
+            .map(|m| (&*m.name, m.start, m.end.unwrap(), m.details.as_deref()))
+            .collect();
+        assert_eq!(
+            markers[1..],
+            [
+                ("Load", 0.5, 2.0, Some("x.org (2.5 kB)")),
+                ("Paint", 1.0, 1.0, None),
+                ("Paint", 1.5, 2.5, None),
+            ]
+        );
+        assert_eq!((markers[0].0, markers[0].1), ("Load", 0.0));
+        assert!((markers[0].2 - 0.2).abs() < 1e-9);
+        let funcs: Vec<_> = new
+            .funcs
+            .iter()
+            .map(|f| (&*f.name, f.group.as_deref(), f.kind, f.file.as_deref(), f.line))
+            .collect();
+        assert_eq!(
+            funcs,
+            [
+                ("start", None, Kind::Foreign, None, None),
+                ("work", Some("libapp.so"), Kind::Foreign, Some("/src/app.c"), Some(12)),
+                ("work2", Some("https://x.org"), Kind::Code, Some("https://x.org/a.js"), Some(7)),
+            ]
+        );
+        assert_eq!((new.start_time, new.interval), (Some(1000500.0), Some(1.0)));
+    }
+
+    #[test]
+    fn origin_of_time() {
+        let check = |from: &str, to: &str, range, first_sample, start_time| {
+            let profile = read_ok(&NEW.replace(from, to));
+            assert_eq!(profile.range, range);
+            assert_eq!(profile.threads[0].times[0], first_sample);
+            assert_eq!(profile.start_time, Some(start_time));
+        };
+        let meta = "\"startTime\": 1000000,";
+        let with = |more: &str| format!("{meta} {more}");
+        check(meta, meta, 0.0..3.0, 0.0, 1000500.0);
+        let both = with("\"profilingStartTime\": 490, \"profilingEndTime\": 510,");
+        check(meta, &both, 0.0..20.0, 10.0, 1000490.0);
+        // The Firefox Profiler wants both.
+        check(meta, &with("\"profilingStartTime\": 490,"), 0.0..3.0, 0.0, 1000500.0);
+        // A marker before the first sample.
+        check("500.5, 501", "498, 501", 0.0..5.0, 2.0, 1000498.0);
+    }
+
+    fn simple(samples: &str, meta: &str) -> String {
+        format!(
+            r#"{{"meta": {{"interval": 2, "preprocessedProfileVersion": 56 {meta}}},
+ "shared": {{"stringArray": ["a", "b"]}},
+ "threads": [{{"name": "t", "samples": {{{samples}}},
+  "stackTable": {{"frame": [0, 1], "prefix": [null, 0]}},
+  "frameTable": {{"func": [0, 1]}}, "funcTable": {{"name": [0, 1]}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn weights() {
+        let bytes = read_ok(&simple(
+            r#""stack": [0, 1, 1], "time": [0, 1, 2], "weight": [100, 2000, 5],
+               "weightType": "bytes""#,
+            "",
+        ));
+        assert_eq!((bytes.unit, bytes.mode, bytes.is_timed()), (Unit::Bytes, Mode::Alloc, false));
+        assert_eq!(bytes.threads[0].total(), 2105.0);
+        let tracing = read_ok(&simple(
+            r#""stack": [0, 1], "time": [0, 1], "weight": [11, 1.5], "weightType": "tracing-ms""#,
+            "",
+        ));
+        assert_eq!((tracing.unit, tracing.threads[0].total()), (Unit::Milliseconds, 12.5));
+        assert!(
+            read(&simple(r#""stack": [0, 1], "time": [0, 1], "weight": [1, -1]"#, "")).is_err()
+        );
+    }
+
+    #[test]
+    fn modes() {
+        for (mode, meta, samples) in [
+            (
+                Mode::Cpu,
+                r#", "sampleUnits": {"threadCPUDelta": "ns"}"#,
+                r#""threadCPUDelta": [null, 2000000, 1900000, 2000000]"#,
+            ),
+            (
+                Mode::Time,
+                r#", "sampleUnits": {"threadCPUDelta": "µs"}"#,
+                r#""threadCPUDelta": [null, 2000, 0, 0]"#,
+            ),
+            (Mode::Time, r#", "product": "Firefox""#, r#""x": 1"#),
+            (Mode::Unknown, "", r#""x": 1"#),
+        ] {
+            let samples = format!(r#""stack": [0, 1, 1, 0], "time": [0, 2, 4, 6], {samples}"#);
+            let profile = read_ok(&simple(&samples, meta));
+            assert_eq!(profile.mode, mode, "{meta}");
+            if mode == Mode::Cpu {
+                assert_eq!(profile.threads[0].cpu, [None, Some(2.0), Some(1.9), Some(2.0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn detection() {
+        for text in [
+            "",
+            "{}",
+            "{\"meta\": {}}",
+            "[1, 2]",
+            "{broken",
+            "a;b 3",
+            "{\"traceEvents\": []}",
+            "{\"meta\": 3, \"threads\": []}",
+        ] {
+            assert!(read(text).unwrap().is_none(), "{text:?}");
+        }
+        let gecko = r#"{"meta": {"version": 34}, "threads": [{"samples":
+            {"schema": {"stack": 0}, "data": []}}]}"#;
+        assert!(read(gecko).unwrap_err().to_string().contains("Firefox itself"));
+        let empty = r#"{"meta": {"preprocessedProfileVersion": 60}, "threads": []}"#;
+        assert!(read(empty).unwrap_err().to_string().contains("no samples"));
+    }
+
+    #[test]
+    fn broken_tables_are_errors() {
+        let samples = r#""stack": [0, 1], "time": [0, 1]"#;
+        let good = simple(samples, "");
+        assert!(read(&good).is_ok());
+        for (from, to) in [
+            ("\"stack\": [0, 1]", "\"stack\": [0, 7]"),
+            ("[null, 0]", "[1, 0]"),
+            ("[null, 0]", "[null, 9]"),
+            ("\"frame\": [0, 1]", "\"frame\": [0, 5]"),
+            ("\"func\": [0, 1]", "\"func\": [0, 5]"),
+        ] {
+            assert!(good.contains(from));
+            assert!(read(&good.replace(from, to)).is_err(), "{from} to {to}");
+        }
+    }
+}

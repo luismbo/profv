@@ -1,0 +1,172 @@
+//! The command line.
+
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Reports of statistical profiles",
+    long_about = "Reports of statistical profiles.\n\n\
+        Reads profiles of the Firefox Profiler and samply, .eprof files, the output of \
+        `perf script`, and folded stacks, compressed with gzip or not.",
+    after_help = "Functions are named as reports show them, such as \"main (libfoo.so)\" if there \
+        are many of that name. Percentages are of the samples shown, after all options."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Say what is in a profile: its threads, times, events and markers
+    Info(Info),
+    /// List functions, by the samples where each was running
+    Report(Report),
+    /// Show the call tree
+    Tree(Tree),
+    /// Show who called a function, and what it called
+    Callers(Callers),
+    /// Show what markers recorded, such as garbage collections
+    Markers(Markers),
+}
+
+#[derive(Args)]
+pub struct Input {
+    /// The profile, or - for the standard input
+    pub file: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
+    /// Write JSON, with numbers that are not rounded
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct Info {
+    #[command(flatten)]
+    pub input: Input,
+}
+
+/// Which samples to show.
+#[derive(Args)]
+pub struct Samples {
+    /// Show only threads with this name or id, or else with it in their name
+    #[arg(short, long, value_name = "THREAD", help_heading = "Samples")]
+    pub thread: Vec<String>,
+    /// Show only this time, as 1.5s,2s or 300ms, (seconds without a unit)
+    #[arg(
+        short,
+        long,
+        value_name = "START,END",
+        help_heading = "Samples",
+        allow_hyphen_values = true
+    )]
+    pub range: Option<String>,
+}
+
+/// Options that rewrite stacks, applied in the order given.
+#[derive(Args)]
+pub struct Stacks {
+    /// Show only samples with a function whose name has any of these strings,
+    /// after the transforms
+    #[arg(short, long, value_name = "TEXT,...", help_heading = "Samples")]
+    pub filter: Option<String>,
+    /// Show only what the function calls
+    #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
+    pub focus: Vec<String>,
+    /// Remove the function, charging what it did to its callers
+    #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
+    pub merge: Vec<String>,
+    /// Drop the samples with the function
+    #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
+    pub drop: Vec<String>,
+    /// Charge whatever the function calls to itself
+    #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
+    pub collapse: Vec<String>,
+    /// Join recursive calls of the function
+    #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
+    pub collapse_recursion: Vec<String>,
+    /// Show consecutive functions of a library, package or file as one
+    #[arg(long, value_name = "GROUP", help_heading = "Transforms, applied in order")]
+    pub collapse_group: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct Report {
+    #[command(flatten)]
+    pub input: Input,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Sort by the samples with the function on the stack, running or not
+    #[arg(long)]
+    pub by_total: bool,
+    /// Show only functions whose name has any of these strings. Percentages
+    /// stay the same, unlike with --filter
+    #[arg(short, long, value_name = "TEXT,...")]
+    pub search: Option<String>,
+    /// Show this many functions, or 0 for all
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 40)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct Tree {
+    #[command(flatten)]
+    pub input: Input,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Start from the functions that were running, with their callers below
+    #[arg(short, long)]
+    pub inverted: bool,
+    /// Leave out calls with less than this percentage of the samples
+    #[arg(short, long, value_name = "PERCENT", default_value_t = 1.0)]
+    pub min_percent: f64,
+    /// Show this many levels, or 0 for all
+    #[arg(short, long, value_name = "N", default_value_t = 0)]
+    pub depth: usize,
+    /// Show this many lines, or 0 for all
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 200)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct Callers {
+    #[command(flatten)]
+    pub input: Input,
+    /// The function
+    pub function: String,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Show this many callers and callees, or 0 for all
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 20)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct Markers {
+    #[command(flatten)]
+    pub input: Input,
+    #[command(flatten)]
+    pub samples: Samples,
+    /// List each marker, instead of adding up those with the same name
+    #[arg(short, long)]
+    pub list: bool,
+    /// Show only markers whose name or details have any of these strings
+    #[arg(short, long, value_name = "TEXT,...")]
+    pub search: Option<String>,
+    /// Show only markers that lasted this long, as 10ms or 1.5s
+    #[arg(long, value_name = "TIME")]
+    pub min_duration: Option<String>,
+    /// Show this many lines, or 0 for all
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 40)]
+    pub limit: usize,
+}

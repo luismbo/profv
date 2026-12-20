@@ -1,67 +1,231 @@
-use crate::layout::{Chart, activity};
-use crate::tree::{CallTree, Callees};
-use crate::{Func, Profile, Stack, Thread, synthetic};
+use crate::inverted::{InvertedId, InvertedTree};
+use crate::layout::{Chart, Span, activity};
+use crate::tree::CallTree;
+use crate::view::{Transform, View, ViewOptions};
+use crate::{Frame, Func, FuncId, Profile, Thread, stats, synthetic};
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 
-fn call_tree(p: &Profile, threads: &[usize], range: &Range<f64>) -> CallTree {
-    CallTree::new(p, &Arc::new(Callees::new(&p.stacks)), threads, range)
+/// A profile with a thread for each list of stacks, whose functions are
+/// letters, outermost first. A stack of "" is idle. Samples are 1 ms apart.
+fn letters(threads: &[&[&str]]) -> Profile {
+    let mut p = Profile::default();
+    for (i, letter) in ('a'..='h').enumerate() {
+        let group = if i < 3 { "abc" } else { "rest" };
+        p.funcs.push(Func {
+            name: letter.to_string(),
+            group: Some(group.into()),
+            ..Func::default()
+        });
+        p.frames.push(Frame { func: i as FuncId, ..Frame::default() });
+    }
+    for stacks in threads {
+        let mut thread = Thread::default();
+        for (i, stack) in stacks.iter().enumerate() {
+            let items = stack.bytes().map(|b| (b - b'a') as u32);
+            thread.stacks.push(p.stacks.intern_path(items));
+            thread.times.push(i as f64 + 1.0);
+        }
+        p.range.end = p.range.end.max(stacks.len() as f64);
+        p.threads.push(thread);
+    }
+    p
 }
 
-/// Samples at 1 to 5 ms: main;a, main;a, main;b, idle, main;a.
-fn small() -> Profile {
-    let mut p = Profile { range: 0.0..5.0, ..Profile::default() };
-    for name in ["main", "a", "b"] {
-        p.funcs.push(Func { name: name.into(), category: 0 });
-    }
-    let main = p.stacks.intern(Stack { prefix: None, func: 0 });
-    let a = p.stacks.intern(Stack { prefix: Some(main), func: 1 });
-    let b = p.stacks.intern(Stack { prefix: Some(main), func: 2 });
-    p.threads.push(Thread {
-        name: "t".into(),
-        times: vec![1.0, 2.0, 3.0, 4.0, 5.0],
-        stacks: vec![Some(a), Some(a), Some(b), None, Some(a)],
-    });
-    p
+fn f(letter: char) -> FuncId {
+    letter as u32 - 'a' as u32
+}
+
+fn plain(p: &Profile) -> View {
+    View::new(p, &ViewOptions::default())
+}
+
+fn tree(p: &Profile, range: Option<&Range<f64>>) -> CallTree {
+    CallTree::new(p, &plain(p), &[0], range)
+}
+
+/// The stacks of the first thread after `transforms`, with "-" if dropped.
+fn transformed(p: &Profile, transforms: &[Transform]) -> Vec<String> {
+    let options = ViewOptions { transforms: transforms.to_vec(), ..ViewOptions::default() };
+    let view = View::new(p, &options);
+    let name = |f: u32| p.funcs[f as usize].name.clone();
+    let stacks = p.threads[0].stacks.iter().map(|&s| view.node(s));
+    stacks
+        .map(|n| n.map_or("-".into(), |n| view.nodes.items(n).into_iter().map(name).collect()))
+        .collect()
+}
+
+#[test]
+fn transforms_rewrite_stacks() {
+    use Transform::*;
+    let p = letters(&[&["abcd", "abab", "ad", "b", "abbc"]]);
+    let path = |s: &str| s.chars().map(f).collect::<Vec<_>>();
+    let check = |transform, expected: [&str; 5]| {
+        assert_eq!(transformed(&p, std::slice::from_ref(&transform)), expected, "{transform:?}");
+    };
+    check(FocusFunction(f('b')), ["bcd", "bab", "-", "b", "bbc"]);
+    check(FocusNode { path: path("ab"), inverted: false }, ["bcd", "bab", "-", "-", "bbc"]);
+    check(FocusNode { path: path("cb"), inverted: true }, ["-", "-", "-", "-", "abb"]);
+    check(FocusNode { path: path("ba"), inverted: true }, ["-", "aba", "-", "-", "-"]);
+    check(MergeFunction(f('b')), ["acd", "aa", "ad", "-", "ac"]);
+    check(MergeNode(path("ab")), ["acd", "aab", "ad", "b", "abc"]);
+    check(DropFunction(f('c')), ["-", "abab", "ad", "b", "-"]);
+    check(CollapseSubtree(f('b')), ["ab", "ab", "ad", "b", "ab"]);
+    check(CollapseRecursion(f('b')), ["abcd", "ab", "ad", "b", "abc"]);
+    check(CollapseDirectRecursion(f('b')), ["abcd", "abab", "ad", "b", "abc"]);
+    assert_eq!(
+        transformed(&p, &[MergeFunction(f('a')), FocusFunction(f('c'))]),
+        ["cd", "-", "-", "-", "c"]
+    );
+}
+
+#[test]
+fn groups_collapse_into_one_function() {
+    let mut p = letters(&[&["abcd", "dab", "dada"]]);
+    let func = p.group_func("abc");
+    assert_eq!(p.group_func("abc"), func);
+    let collapse = Transform::CollapseGroup { group: "abc".into(), func };
+    assert_eq!(transformed(&p, &[collapse]), ["abcd", "dabc", "dabcdabc"]);
+}
+
+#[test]
+fn filters_keep_whole_stacks() {
+    let p = letters(&[&["abc", "ad", "b"]]);
+    let options = ViewOptions { filter: Some("C, d".into()), ..ViewOptions::default() };
+    let view = View::new(&p, &options);
+    let shown: Vec<_> = p.threads[0].stacks.iter().map(|&s| view.node(s).is_some()).collect();
+    assert_eq!(shown, [true, true, false]);
 }
 
 #[test]
 fn tree_counts_and_order() {
-    let p = small();
-    let tree = call_tree(&p, &[0], &p.range);
-    assert_eq!(tree.samples, 4);
-    assert_eq!(tree.total, [4, 3, 1]);
-    assert_eq!(tree.own, [0, 3, 1]);
-    assert_eq!(tree.children(None), [0]);
-    assert_eq!(tree.children(Some(0)), [1, 2]);
-    assert!(tree.children(Some(1)).is_empty());
-    assert!(tree.has_children(0) && !tree.has_children(1));
+    let p = letters(&[&["ab", "ab", "ac", "", "ab"]]);
+    let view = plain(&p);
+    let tree = tree(&p, None);
+    assert_eq!(tree.weight, 4.0);
+    let root = tree.children(None);
+    assert_eq!(root.len(), 1);
+    let names: Vec<_> = tree.children(Some(root[0])).iter().map(|&n| view.func(n)).collect();
+    assert_eq!(names, [f('b'), f('c')]);
+    assert_eq!((tree.own[root[0] as usize], tree.total[root[0] as usize]), (0.0, 4.0));
+    assert!(tree.has_children(root[0]));
+}
+
+#[test]
+fn inverted_trees_start_at_the_innermost_function() {
+    let p = letters(&[&["ab", "cb", "a"]]);
+    let view = plain(&p);
+    let mut tree = InvertedTree::new(&view, &tree(&p, None));
+    let roots = tree.children(&view, None);
+    let row = |tree: &InvertedTree, n| (tree.func(n), tree.total(n));
+    let rows: Vec<_> = roots.clone().map(|n| row(&tree, n)).collect();
+    assert_eq!(rows, [(f('b'), 2.0), (f('a'), 1.0)]);
+    let callers = tree.children(&view, Some(roots.start));
+    let rows: Vec<_> = callers.clone().map(|n| row(&tree, n)).collect();
+    assert_eq!(rows, [(f('a'), 1.0), (f('c'), 1.0)]);
+    assert_eq!(tree.children(&view, Some(roots.start)), callers);
+    assert!(tree.children(&view, Some(callers.start)).is_empty());
+}
+
+/// Every path of an inverted tree, against counting the reversed stacks.
+#[test]
+fn inverted_trees_agree_with_counting() {
+    let profile = crate::synthetic::profile(1, 500);
+    let view = plain(&profile);
+    let mut counts: HashMap<Vec<FuncId>, f64> = HashMap::new();
+    for stack in &profile.threads[0].stacks {
+        let Some(node) = view.node(*stack) else { continue };
+        let mut path = view.nodes.items(node);
+        path.reverse();
+        for end in 1..=path.len() {
+            *counts.entry(path[..end].to_vec()).or_default() += 1.0;
+        }
+    }
+    let mut tree = InvertedTree::new(&view, &tree(&profile, None));
+    let mut found = HashMap::new();
+    let mut pending: Vec<(InvertedId, Vec<FuncId>)> =
+        tree.children(&view, None).map(|n| (n, Vec::new())).collect();
+    while let Some((node, mut path)) = pending.pop() {
+        path.push(tree.func(node));
+        assert!(found.insert(path.clone(), tree.total(node)).is_none());
+        pending.extend(tree.children(&view, Some(node)).map(|n| (n, path.clone())));
+    }
+    assert_eq!(found, counts);
+}
+
+#[test]
+fn weights_and_threads_add_up() {
+    let mut p = letters(&[&["ab", "a"], &["b", "ab"]]);
+    p.threads[0].weights = vec![10.0, 0.5];
+    let tree = CallTree::new(&p, &plain(&p), &[0, 1], None);
+    assert_eq!(tree.weight, 12.5);
+    assert_eq!(p.threads[0].total(), 10.5);
+}
+
+#[test]
+fn functions_count_each_sample_once() {
+    let p = letters(&[&["aba", "ab", "b"]]);
+    let stats = stats::functions(&p, &plain(&p), &tree(&p, None));
+    let rows: Vec<_> = stats.iter().map(|s| (s.func, s.own, s.total)).collect();
+    assert_eq!(rows, [(f('b'), 2.0, 3.0), (f('a'), 1.0, 2.0)]);
+}
+
+#[test]
+fn neighbors_add_up_to_the_total() {
+    let p = letters(&[&["abcb", "ab", "b", "dbe", "a"]]);
+    let n = stats::neighbors(&plain(&p), &tree(&p, None), f('b'));
+    assert_eq!((n.own, n.total), (3.0, 4.0));
+    assert_eq!(n.callers, [(Some(f('a')), 2.0), (None, 1.0), (Some(f('d')), 1.0)]);
+    assert_eq!(n.callees, [(f('c'), 1.0), (f('e'), 1.0)]);
+}
+
+#[test]
+fn labels_are_unique() {
+    let mut p = Profile::default();
+    for (name, group, file) in [
+        ("main", Some("app"), None),
+        ("main", Some("lib"), None),
+        ("x", None, None),
+        ("y", None, Some("/a/y.c")),
+        ("y", None, Some("/b/y.c")),
+    ] {
+        p.funcs.push(Func {
+            name: name.into(),
+            group: group.map(str::to_owned),
+            file: file.map(str::to_owned),
+            line: Some(3),
+            ..Func::default()
+        });
+    }
+    assert_eq!(p.labels(), ["main (app)", "main (lib)", "x", "y (y.c:3)", "y (y.c:3) <2>"]);
 }
 
 #[test]
 fn range_between_samples_shows_what_was_running() {
-    let p = small();
-    let tree = call_tree(&p, &[0], &(2.2..2.8));
-    assert_eq!((tree.samples, tree.total[2]), (1, 1));
-    assert_eq!(call_tree(&p, &[0], &(1.0..3.0)).samples, 2);
+    let p = letters(&[&["ab", "ab", "ac", "", "ab"]]);
+    let weight = |range: Range<f64>| tree(&p, Some(&range)).weight;
+    assert_eq!(weight(2.2..2.8), 1.0);
+    assert_eq!(weight(1.0..3.0), 2.0);
+    assert_eq!(weight(3.1..3.9), 0.0);
 }
 
 #[test]
 fn stack_chart_joins_calls_and_breaks_at_idle() {
-    let p = small();
-    let chart = Chart::stack_chart(&p, &p.threads[0]);
+    let p = letters(&[&["ab", "ab", "ac", "", "ab"]]);
+    let view = plain(&p);
+    let chart = Chart::stack_chart(&p, &view, &p.threads[0]);
     let spans = |row: usize| -> Vec<_> {
-        chart.rows[row].iter().map(|s| (s.start, s.end, s.stack)).collect()
+        chart.rows[row].iter().map(|s| (s.start, s.end, view.func(s.node))).collect()
     };
-    assert_eq!(spans(0), [(0.0, 3.0, 0), (4.0, 5.0, 0)]);
-    assert_eq!(spans(1), [(0.0, 2.0, 1), (2.0, 3.0, 2), (4.0, 5.0, 1)]);
-    assert_eq!(chart.at(1, 2.5).unwrap().stack, 2);
+    assert_eq!(spans(0), [(0.0, 3.0, f('a')), (4.0, 5.0, f('a'))]);
+    assert_eq!(spans(1), [(0.0, 2.0, f('b')), (2.0, 3.0, f('c')), (4.0, 5.0, f('b'))]);
+    assert_eq!(view.func(chart.at(1, 2.5).unwrap().node), f('c'));
     assert!(chart.at(1, 3.5).is_none());
 }
 
 #[test]
 fn activity_is_the_busy_part() {
-    let p = small();
+    let p = letters(&[&["ab", "ab", "ac", "", "ab"]]);
     assert_eq!(activity(&p, &p.threads[0], &p.range, 5), [1.0, 1.0, 1.0, 0.0, 1.0]);
     assert_eq!(activity(&p, &p.threads[0], &(2.0..4.0), 1), [0.5]);
 }
@@ -69,7 +233,7 @@ fn activity_is_the_busy_part() {
 #[test]
 fn visible_covers_every_box_once_with_bounded_work() {
     let p = synthetic::profile(2, 100_000);
-    let chart = Chart::stack_chart(&p, &p.threads[0]);
+    let chart = Chart::stack_chart(&p, &plain(&p), &p.threads[0]);
     assert!(chart.len() > 100_000, "only {} boxes", chart.len());
     for row in 0..chart.rows.len() {
         let visible = chart.visible(row, &p.range, 1000.0, 1.0);
@@ -88,30 +252,85 @@ fn visible_covers_every_box_once_with_bounded_work() {
 #[test]
 fn flame_graph_matches_tree() {
     let p = synthetic::profile(1, 5_000);
-    let tree = call_tree(&p, &[0], &p.range);
+    let tree = tree(&p, None);
     let chart = Chart::flame_graph(&tree, 0.0);
     let width: f64 = chart.rows[0].iter().map(|s| s.end - s.start).sum();
-    assert_eq!(width, tree.samples as f64);
-    assert_eq!(chart.len(), tree.total.iter().filter(|&&t| t > 0).count());
+    assert_eq!(width, tree.weight);
+    assert_eq!(chart.len(), tree.total.iter().filter(|&&t| t > 0.0).count());
     for row in &chart.rows {
         assert!(row.windows(2).all(|w| w[0].end <= w[1].start));
     }
-}
-
-#[test]
-fn flame_graph_leaves_out_only_small_calls() {
-    let p = synthetic::profile(1, 5_000);
-    let tree = call_tree(&p, &[0], &p.range);
+    // Without small calls.
     let chart = Chart::flame_graph(&tree, 10.0);
-    assert_eq!(chart.len(), tree.total.iter().filter(|&&t| t >= 10).count());
+    assert_eq!(chart.len(), tree.total.iter().filter(|&&t| t >= 10.0).count());
 }
 
 #[test]
 fn narrow_boxes_join_but_wide_ones_stay_apart() {
     let spans = [(0.0, 10.0), (10.0, 10.1), (10.1, 10.2), (10.2, 12.4), (50.0, 50.1), (50.1, 60.0)];
-    let row = spans.map(|(start, end)| crate::layout::Span { start, end, stack: 0 }).to_vec();
-    let chart = Chart { rows: vec![row] };
+    let chart =
+        Chart { rows: vec![spans.map(|(start, end)| Span { start, end, node: 0 }).to_vec()] };
     let visible = chart.visible(0, &(0.0..100.0), 100.0, 1.0);
     let runs: Vec<_> = visible.iter().map(|v| (v.first, v.count)).collect();
     assert_eq!(runs, [(0, 1), (1, 2), (3, 1), (4, 1), (5, 1)]);
+}
+
+/// What `stats` says, against counting the functions of each sample.
+#[test]
+fn stats_agree_with_counting() {
+    let profile = crate::synthetic::profile(2, 3000);
+    let recursive = ViewOptions {
+        // Make functions recursive, which is what is hard to count.
+        transforms: (0..4).map(Transform::MergeFunction).collect(),
+        ..ViewOptions::default()
+    };
+    for options in [ViewOptions::default(), recursive] {
+        let view = View::new(&profile, &options);
+        let tree = CallTree::new(&profile, &view, &[0, 1], None);
+        let n = profile.funcs.len();
+        let (mut own, mut total) = (vec![0.0; n], vec![0.0; n]);
+        let mut paths = Vec::new();
+        for stack in profile.threads.iter().flat_map(|t| &t.stacks) {
+            let Some(node) = view.node(*stack) else { continue };
+            let path = view.nodes.items(node);
+            own[*path.last().unwrap() as usize] += 1.0;
+            let mut funcs = path.clone();
+            funcs.sort_unstable();
+            funcs.dedup();
+            funcs.iter().for_each(|&f| total[f as usize] += 1.0);
+            paths.push(path);
+        }
+        let stats = stats::functions(&profile, &view, &tree);
+        assert_eq!(stats.len(), total.iter().filter(|&&t| t > 0.0).count());
+        for row in &stats {
+            let f = row.func as usize;
+            assert_eq!((row.own, row.total), (own[f], total[f]));
+            let found = stats::neighbors(&view, &tree, row.func);
+            assert_eq!((found.own, found.total), (own[f], total[f]));
+            let (mut callers, mut callees) = (HashMap::new(), HashMap::new());
+            for path in &paths {
+                let Some(i) = path.iter().position(|&g| g == row.func) else { continue };
+                *callers.entry(i.checked_sub(1).map(|i| path[i])).or_insert(0.0) += 1.0;
+                if let Some(&callee) = path.get(i + 1) {
+                    *callees.entry(callee).or_insert(0.0) += 1.0;
+                }
+            }
+            assert_eq!(found.callers.into_iter().collect::<HashMap<_, f64>>(), callers);
+            assert_eq!(found.callees.into_iter().collect::<HashMap<_, f64>>(), callees);
+        }
+    }
+}
+
+/// Views without changes are made in another way, with the same result.
+#[test]
+fn plain_views_are_like_rewritten_ones() {
+    let profile = crate::synthetic::profile(1, 3000);
+    let plain = View::new(&profile, &ViewOptions::default());
+    let transforms = vec![Transform::MergeFunction(FuncId::MAX)];
+    let other = View::new(&profile, &ViewOptions { transforms, ..ViewOptions::default() });
+    assert_eq!(plain.nodes.len(), other.nodes.len());
+    for stack in &profile.threads[0].stacks {
+        let items = |view: &View| view.node(*stack).map(|node| view.nodes.items(node));
+        assert_eq!(items(&plain), items(&other));
+    }
 }
