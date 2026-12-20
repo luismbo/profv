@@ -1,6 +1,6 @@
 //! The reports.
 
-use crate::args::{Callers, Command, Gui, Info, Input, Markers, Report, Tree};
+use crate::args::{Callers, Command, Diff, Gui, Info, Input, Markers, Report, Tree};
 use crate::output::*;
 use crate::selection::{find_function, open, parse_time, select, shown};
 use anyhow::{Context, Result, bail};
@@ -21,6 +21,7 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Tree(options) => tree(options, matches),
         Command::Callers(options) => callers(options, matches),
         Command::Markers(options) => markers(options),
+        Command::Diff(options) => diff(options, matches),
         Command::Export(options) => {
             let input =
                 Input { file: options.file.clone(), event: options.event.clone(), json: false };
@@ -186,6 +187,115 @@ fn report(options: &Report, matches: &ArgMatches) -> Result<String> {
             weight(row.total),
             shown.percent(row.total),
             shown.labels[row.func as usize]
+        )?;
+    }
+    if left > 0 {
+        writeln!(out, "\n{} more: use --limit 0 to show all", count_text(left, "function"))?;
+    }
+    Ok(out)
+}
+
+fn diff(options: &Diff, matches: &ArgMatches) -> Result<String> {
+    let input = |file: &std::path::PathBuf| Input {
+        file: file.clone(),
+        event: options.event.clone(),
+        json: options.json,
+    };
+    let old = shown(&input(&options.old), &options.samples, &options.stacks, matches)?;
+    let new = shown(&input(&options.new), &options.samples, &options.stacks, matches)?;
+    let absolute = options.absolute;
+    if absolute && old.profile.unit != new.profile.unit {
+        bail!(
+            "the profiles count {} and {}: compare percentages instead",
+            unit_name(old.profile.unit),
+            unit_name(new.profile.unit)
+        );
+    }
+    let mut changes = model::diff::compare(&old, &new, absolute);
+    if options.by_total {
+        changes.sort_by(|a, b| {
+            let total = b.total().abs().total_cmp(&a.total().abs());
+            total.then(b.own().abs().total_cmp(&a.own().abs()))
+        });
+    }
+    let label = |change: &model::diff::Change| match change.new {
+        Some(id) => new.labels[id as usize].clone(),
+        None => old.labels[change.old.unwrap_or_default() as usize].clone(),
+    };
+    if let Some(search) = &options.search {
+        changes.retain(|change| matches_text(search, &label(change)));
+    }
+    let count = limited(changes.len(), options.limit);
+    let left = changes.len() - count;
+    if options.json {
+        let mut value = json_start("diff", &options.new, &new.profile);
+        value["old"] = json_start("diff", &options.old, &old.profile);
+        value["old"]["shown"] = json_shown(&old);
+        value["shown"] = json_shown(&new);
+        value["functions"] = changes[..count]
+            .iter()
+            .map(|change| {
+                let mut value = match (change.new, change.old) {
+                    (Some(id), _) => json_function(&new, id),
+                    (None, id) => json_function(&old, id.unwrap_or_default()),
+                };
+                let suffix = if absolute { "" } else { "Percent" };
+                value[format!("oldSelf{suffix}")] = json!(change.old_own);
+                value[format!("newSelf{suffix}")] = json!(change.new_own);
+                value[format!("oldTotal{suffix}")] = json!(change.old_total);
+                value[format!("newTotal{suffix}")] = json!(change.new_total);
+                value["selfChange"] = json!(change.own());
+                value["totalChange"] = json!(change.total());
+                value
+            })
+            .collect();
+        value["omitted"] = json!(left);
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&old.profile) + &warnings(&new.profile);
+    writeln!(out, "Old: {}", old.summary())?;
+    writeln!(out, "New: {}\n", new.summary())?;
+    let unit = unit_name(new.profile.unit);
+    let (own, total) = if absolute {
+        (format!("Self ({unit})"), format!("Total ({unit})"))
+    } else {
+        ("Self %".to_owned(), "Total %".to_owned())
+    };
+    let width = if absolute { 10 } else { 6 };
+    let all = 3 * width + 4;
+    writeln!(out, "{own:>all$}  {total:>all$}")?;
+    let (o, n, c) = ("Old", "New", "Change");
+    writeln!(
+        out,
+        "{o:>width$} {n:>width$} {c:>w$}  {o:>width$} {n:>width$} {c:>w$}  Function",
+        w = width + 2
+    )?;
+    // Missing from one of them, which "0.0" would not tell.
+    let amount = |id: Option<u32>, value: f64| match id {
+        Some(_) if absolute => weight_text(value, new.profile.unit),
+        Some(_) => format!("{value:.1}"),
+        None => "-".into(),
+    };
+    let change_text = |value: f64| {
+        let text = if absolute {
+            weight_text(value.abs(), new.profile.unit)
+        } else {
+            format!("{:.1}", value.abs())
+        };
+        if value < 0.0 { format!("-{text}") } else { format!("+{text}") }
+    };
+    for change in &changes[..count] {
+        writeln!(
+            out,
+            "{:>width$} {:>width$} {:>w$}  {:>width$} {:>width$} {:>w$}  {}",
+            amount(change.old, change.old_own),
+            amount(change.new, change.new_own),
+            change_text(change.own()),
+            amount(change.old, change.old_total),
+            amount(change.new, change.new_total),
+            change_text(change.total()),
+            label(change),
+            w = width + 2,
         )?;
     }
     if left > 0 {

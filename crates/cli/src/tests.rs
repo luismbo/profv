@@ -225,3 +225,23 @@ fn export() {
     file.run(&format!("export {} --drop f", folded.0.display())).unwrap();
     assert_eq!(std::fs::read_to_string(&folded.0).unwrap(), "main;g 3\n");
 }
+
+#[test]
+fn diff() {
+    let old = folded();
+    let new = File::new("main;parse;read 2\nmain;parse;alloc 2\nmain;write 4\n");
+    let both = format!("diff {} -n 2", new.0.display());
+    let text = old.run(&both).unwrap();
+    let lines: Vec<_> = text.lines().skip(5).collect();
+    let words = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(words(lines[0]), ["-", "50.0", "+50.0", "-", "50.0", "+50.0", "write"]);
+    assert_eq!(words(lines[1]), ["60.0", "25.0", "-35.0", "60.0", "25.0", "-35.0", "read"]);
+    let json = old.json(&format!("{both} --absolute"));
+    let functions = json["functions"].as_array().unwrap();
+    let read = functions.iter().find(|f| f["name"] == "read").unwrap();
+    assert_eq!(
+        (&read["oldSelf"], &read["newSelf"], &read["selfChange"]),
+        (&json!(6.0), &json!(2.0), &json!(-4.0))
+    );
+    assert_eq!(json["omitted"], 4);
+}

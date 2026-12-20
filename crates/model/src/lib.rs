@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod cursor;
+pub mod diff;
 pub mod flame;
 pub mod functions;
 pub mod inverted;

@@ -61,7 +61,7 @@ name.
     PROG export FILE profile.json          # for the Firefox Profiler
     PROG export FILE x.folded --thread main
     PROG tui FILE                          # takes the same filters
-    PROG diff OLD NEW                      # later
+    PROG diff OLD NEW                      # functions whose share changed most
 
 - JSON output has a version.
 - Functions are named, not numbered. Ambiguous names are errors that list the
@@ -183,7 +183,11 @@ pinned, and code that uses it stays in the `gui` crate.
    and text in UTF-16. All of speedscope's sample files of these formats read,
    as do Go's own CPU and heap profiles. Not read: `perf.data` itself (use
    `perf script`), Instruments, callgrind, stackprof, V8 logs, JFR, Safari
-   and Firefox's own format.
+   and Firefox's own format. `diff OLD NEW` lists functions by how much
+   their share of each profile changed, or with `--absolute` their amounts,
+   with the options of other reports applied to both; functions are the same
+   if their names and groups are. Still to do: comparing call trees, and
+   comparisons in the TUI and GUI.
 
 ## Risks
 

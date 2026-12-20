@@ -31,6 +31,8 @@ pub enum Command {
     Callers(Callers),
     /// Show what markers recorded, such as garbage collections
     Markers(Markers),
+    /// Compare two profiles, such as before and after a change
+    Diff(Diff),
     /// Write a profile for other programs, such as the Firefox Profiler
     Export(Export),
     /// Explore a profile in the terminal
@@ -114,6 +116,40 @@ pub struct Report {
     pub by_total: bool,
     /// Show only functions whose name has any of these strings. Percentages
     /// stay the same, unlike with --filter
+    #[arg(short, long, value_name = "TEXT,...")]
+    pub search: Option<String>,
+    /// Show this many functions, or 0 for all
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 40)]
+    pub limit: usize,
+}
+
+#[derive(Args)]
+#[command(after_help = "Functions are the same in both if they have the same name and library, \
+    package or file. Percentages are of what each profile shows, after all options, which apply \
+    to both. Changes are the new percentage, or amount, minus the old one.")]
+pub struct Diff {
+    /// The profile before
+    pub old: PathBuf,
+    /// The profile after
+    pub new: PathBuf,
+    /// Which event to show, if perf recorded several [default: the most common]
+    #[arg(long, value_name = "NAME")]
+    pub event: Option<String>,
+    /// Write JSON, with numbers that are not rounded
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Sort by the change of the samples with the function on the stack
+    #[arg(long)]
+    pub by_total: bool,
+    /// Compare amounts, such as milliseconds, instead of percentages, if both
+    /// profiles count the same
+    #[arg(short, long)]
+    pub absolute: bool,
+    /// Show only functions whose name has any of these strings
     #[arg(short, long, value_name = "TEXT,...")]
     pub search: Option<String>,
     /// Show this many functions, or 0 for all
