@@ -822,7 +822,8 @@ fn pictures() {
     let mut s = Screen::new(read(), 1280.0, 800.0, true);
     s.picture(&directory.join("start.png"));
     s.drag(s.in_track(0, 0.35), s.in_track(0, 0.6));
-    s.go(s.in_track(1, 0.7), false);
+    let other = s.read(|v| v.state.profile.threads.len().min(2) - 1);
+    s.go(s.in_track(other, 0.7), false);
     s.picture(&directory.join("selection.png"));
     s.keys("escape / s o r t enter");
     s.picture(&directory.join("filter.png"));

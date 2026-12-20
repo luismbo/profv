@@ -4,12 +4,15 @@
 //! another format, or an error if they are in its own but wrong.
 
 mod builder;
+mod chrome;
 mod eprof;
 mod firefox;
 mod firefox_writer;
 mod folded;
 mod perf;
+mod pprof;
 mod sexp;
+mod speedscope;
 mod write;
 
 pub use write::{Format, format_of, write_file};
@@ -50,20 +53,33 @@ pub fn read(path: &Path, mut bytes: Vec<u8>, options: &Options) -> Result<Profil
     if bytes.starts_with(b"PERFILE2") {
         bail!("this is perf's own format: open the output of `perf script -i FILE` instead");
     }
+    if let Some(profile) = pprof::read(&bytes, options)? {
+        return Ok(profile);
+    }
+    if let Some(text) = utf16(&bytes) {
+        bytes = text.into_bytes();
+    }
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}');
     let profile = match eprof::read(path, text)? {
         Some(profile) => profile,
         None => match firefox::read(text)? {
             Some(profile) => profile,
-            None => match perf::read(text, options)? {
+            None => match speedscope::read(text)? {
                 Some(profile) => profile,
-                None => match folded::read(path, text)? {
+                None => match chrome::read(text)? {
                     Some(profile) => profile,
-                    None => bail!(
-                        "unknown format: this reads profiles of the Firefox Profiler and \
-                         samply, .eprof files, the output of `perf script`, and folded stacks"
-                    ),
+                    None => match perf::read(text, options)? {
+                        Some(profile) => profile,
+                        None => match folded::read(path, text)? {
+                            Some(profile) => profile,
+                            None => bail!(
+                                "unknown format: this reads profiles of the Firefox Profiler \
+                                 and samply, speedscope, Chrome and Node, pprof, .eprof files, \
+                                 the output of `perf script`, and folded stacks"
+                            ),
+                        },
+                    },
                 },
             },
         },
@@ -74,4 +90,34 @@ pub fn read(path: &Path, mut bytes: Vec<u8>, options: &Options) -> Result<Profil
         bail!("there is no event {event:?}: this format has no events");
     }
     Ok(profile)
+}
+
+/// The text in `bytes`, if they are UTF-16, as they start with a mark of the
+/// order of bytes.
+fn utf16(bytes: &[u8]) -> Option<String> {
+    let order = match bytes.get(..2)? {
+        [0xff, 0xfe] => u16::from_le_bytes,
+        [0xfe, 0xff] => u16::from_be_bytes,
+        _ => return None,
+    };
+    let units = bytes[2..].as_chunks::<2>().0.iter().map(|&pair| order(pair));
+    Some(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_text() {
+        let text = "main;f 3\n";
+        let little: Vec<u8> =
+            [0xfeff].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> =
+            [0xfeff].into_iter().chain(text.encode_utf16()).flat_map(u16::to_be_bytes).collect();
+        for bytes in [little, big] {
+            let profile = read(Path::new("x.txt"), bytes, &Options::default()).unwrap();
+            assert_eq!(profile.threads[0].total(), 3.0);
+        }
+    }
 }

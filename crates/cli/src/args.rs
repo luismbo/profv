@@ -8,8 +8,9 @@ use std::path::PathBuf;
     version,
     about = "Reports of statistical profiles",
     long_about = "Reports of statistical profiles.\n\n\
-        Reads profiles of the Firefox Profiler and samply, .eprof files, the output of \
-        `perf script`, and folded stacks, compressed with gzip or not.",
+        Reads profiles of the Firefox Profiler and samply, speedscope, Chrome and Node \
+        (.cpuprofile files and traces), pprof, .eprof files, the output of `perf script`, \
+        and folded stacks, compressed with gzip or not.",
     after_help = "Functions are named as reports show them, such as \"main (libfoo.so)\" if there \
         are many of that name. Percentages are of the samples shown, after all options."
 )]

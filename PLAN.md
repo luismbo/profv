@@ -175,6 +175,15 @@ pinned, and code that uses it stays in the `gui` crate.
    draw pictures of it.
 5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,
    source and assembly; opening a profile in the Firefox Profiler's web page.
+   Done so far: speedscope (sampled and evented), Chrome and Node
+   (`.cpuprofile` files, old and new, and traces: profiles in chunks, a
+   "samples" section as Hermes writes, other events as markers, or as stacks
+   when there are no samples, and files cut short), pprof (decoded by hand,
+   without dependencies; each sample type is an event; Go packages as groups),
+   and text in UTF-16. All of speedscope's sample files of these formats read,
+   as do Go's own CPU and heap profiles. Not read: `perf.data` itself (use
+   `perf script`), Instruments, callgrind, stackprof, V8 logs, JFR, Safari
+   and Firefox's own format.
 
 ## Risks
 
