@@ -4,7 +4,7 @@
 use crate::text::{time_text, unit_name, weight_text};
 use crate::tree::CallTree;
 use crate::view::{Transform, View, ViewOptions};
-use crate::{FuncId, Profile};
+use crate::{FuncId, NodeId, Profile};
 use std::ops::Range;
 
 /// Which samples to show.
@@ -107,6 +107,25 @@ impl State {
     fn count(&mut self) {
         let Selection { threads, range } = &self.selection;
         self.tree = CallTree::new(&self.profile, &self.view, threads, range.as_ref());
+    }
+
+    /// The call node of `path`, or of its nearest caller with samples.
+    pub fn nearest_node(&self, path: &[FuncId]) -> Option<NodeId> {
+        let mut node = None;
+        for &func in path {
+            let next = self.view.nodes.find(node, func);
+            let Some(next) = next.filter(|&id| self.tree.total[id as usize] > 0.0) else { break };
+            node = Some(next);
+        }
+        node
+    }
+
+    /// The call node of `func` with the most samples.
+    pub fn main_node(&self, func: FuncId) -> Option<NodeId> {
+        let nodes = (0..self.view.nodes.len() as NodeId).filter(|&id| self.view.func(id) == func);
+        // Among equals, the first.
+        let total = |id: NodeId| self.tree.total[id as usize];
+        nodes.filter(|&id| total(id) > 0.0).rev().max_by(|&a, &b| total(a).total_cmp(&total(b)))
     }
 
     pub fn label(&self, func: FuncId) -> &str {

@@ -1,5 +1,6 @@
 //! What the keys do.
 
+use crate::flame::{FlameGraph, Position};
 use crate::keys::typed;
 use crate::tables::{Callers, Choose, Cursor, FunctionList, Picker};
 use crate::tree::{Snapshot, TreeView};
@@ -24,10 +25,18 @@ pub enum Panel {
     Picker(Picker),
 }
 
+/// What the views showed, to go back to it.
+#[derive(Clone)]
+struct Shown {
+    tree: Snapshot,
+    flame: Position,
+}
+
 pub struct App {
     pub state: State,
     pub place: Place,
     pub tree: TreeView,
+    pub flame: FlameGraph,
     pub functions: FunctionList,
     pub callers: Option<Callers>,
     /// The view to go back to from the callers.
@@ -37,8 +46,8 @@ pub struct App {
     /// Whether each function matches the search.
     pub matching: Vec<bool>,
     pub message: String,
-    /// How the tree was before each transform, if it was shown.
-    history: Vec<Option<Snapshot>>,
+    /// What there was before each transform, if it was shown.
+    history: Vec<Option<Shown>>,
     /// Where the rows of the view were drawn.
     pub body: Rect,
     pub quit: bool,
@@ -53,6 +62,7 @@ impl App {
         };
         App {
             tree: TreeView::new(&state, false),
+            flame: FlameGraph::new(),
             functions: FunctionList::new(&state, None),
             place: Place::CallTree,
             callers: None,
@@ -72,12 +82,14 @@ impl App {
     pub fn selected(&self) -> Option<FuncId> {
         match self.place {
             Place::FunctionList => self.functions.selected(),
+            Place::FlameGraph => self.flame.selected.map(|node| self.state.view.func(node)),
             Place::Callers => self.callers.as_ref()?.selected(),
             _ => self.tree.selected().map(|row| row.func),
         }
     }
 
-    /// The cursor of the view, and how many rows it has.
+    /// The cursor of the view, and how many rows it has. The flame graph has
+    /// its own.
     pub fn cursor(&mut self) -> (&mut Cursor, usize) {
         match (self.place, &mut self.callers) {
             (Place::FunctionList, _) => (&mut self.functions.cursor, self.functions.rows.len()),
@@ -147,6 +159,16 @@ impl App {
                 if self.body.contains((event.column, event.row).into()) =>
             {
                 let line = (event.row - self.body.y) as usize;
+                if self.place == Place::FlameGraph {
+                    let depth = self.flame.depth_of_line(line, self.body.height as usize);
+                    let node = self.flame.at(depth, (event.column - self.body.x) as usize);
+                    if node.is_some() && node == self.flame.selected {
+                        self.key("RET");
+                    } else if node.is_some() {
+                        self.flame.selected = node;
+                    }
+                    return;
+                }
                 let (cursor, count) = self.cursor();
                 let row = cursor.top + line;
                 if row >= count {
@@ -164,6 +186,15 @@ impl App {
     }
 
     fn go(&mut self, by: isize) {
+        if self.place == Place::FlameGraph {
+            let deeper = (by > 0) != self.flame.flipped;
+            for _ in 0..by.unsigned_abs() {
+                if !self.flame.go_deeper(&self.state, deeper) {
+                    break;
+                }
+            }
+            return;
+        }
         let (cursor, count) = self.cursor();
         cursor.go(by, count);
     }
@@ -171,7 +202,13 @@ impl App {
     fn run(&mut self, command: Command) {
         let page = (self.body.height as isize - 1).max(1);
         match command {
-            Command::CallTree => self.place = Place::CallTree,
+            Command::CallTree => {
+                if self.place == Place::FlameGraph {
+                    self.select_flame_in_tree();
+                }
+                self.place = Place::CallTree;
+            }
+            Command::FlameGraph => self.show_flame_graph(),
             Command::FunctionList => {
                 let func = self.selected();
                 self.place = Place::FunctionList;
@@ -196,7 +233,14 @@ impl App {
                 let forward = command == Command::NextMatch;
                 if self.search.is_none() {
                     self.message = "There is no search: s starts one".into();
-                } else if !self.tree.go_to_match(&self.matching, forward) {
+                    return;
+                }
+                let found = if self.place == Place::FlameGraph {
+                    self.flame.go_to_match(&self.state, &self.matching, forward)
+                } else {
+                    self.tree.go_to_match(&self.matching, forward)
+                };
+                if !found {
                     let side = if forward { "after" } else { "before" };
                     self.message = format!("No match {side} this");
                 }
@@ -257,6 +301,34 @@ impl App {
                     self.tree.show_matches(&self.state, &self.matching);
                 }
             }
+            Command::ZoomIn if !self.flame.zoom_in() => {
+                self.message = "This is what is zoomed into: u zooms out".into();
+            }
+            Command::ZoomOut if !self.flame.zoom_out(&self.state) => {
+                self.message = "This is the whole graph".into();
+            }
+            Command::ResetZoom if !self.flame.reset_zoom() => {
+                self.message = "This is the whole graph".into();
+            }
+            Command::ZoomBack if !self.flame.go_back(false) => {
+                self.message = "There is no earlier zoom".into();
+            }
+            Command::ZoomForward if !self.flame.go_back(true) => {
+                self.message = "There is no later zoom".into();
+            }
+            // Done by the conditions above.
+            Command::ZoomIn
+            | Command::ZoomOut
+            | Command::ResetZoom
+            | Command::ZoomBack
+            | Command::ZoomForward => {}
+            Command::NextBox | Command::PreviousBox => {
+                self.flame.go_aside(&self.state, command == Command::NextBox);
+            }
+            Command::Flip => {
+                self.flame.flipped = !self.flame.flipped;
+                self.flame.top = 0;
+            }
             Command::Sort => self.functions.cycle_sort(&self.state),
             Command::Down => self.go(1),
             Command::Up => self.go(-1),
@@ -267,6 +339,44 @@ impl App {
             Command::Quit if self.place == Place::Callers => self.leave_callers(),
             Command::Quit => self.quit = true,
         }
+    }
+
+    /// Show the flame graph, at what was selected in the view before.
+    fn show_flame_graph(&mut self) {
+        let node = match self.place {
+            Place::FlameGraph => return,
+            Place::CallTree if !self.tree.is_inverted() => {
+                self.state.nearest_node(&self.tree.selected_path())
+            }
+            // Any call of the function will do, so keep the one selected.
+            _ => {
+                let current = self
+                    .flame
+                    .selected
+                    .filter(|&node| Some(self.state.view.func(node)) == self.selected());
+                current.or_else(|| self.state.main_node(self.selected()?))
+            }
+        };
+        self.flame.select(&self.state, node);
+        self.place = Place::FlameGraph;
+    }
+
+    fn select_flame_in_tree(&mut self) {
+        let Some(node) = self.flame.selected else { return };
+        if self.tree.is_inverted() {
+            self.tree.select_path(&self.state, &[self.state.view.func(node)]);
+            return;
+        }
+        // The one selected in the tree can be too small for the graph, which
+        // then selects its caller.
+        let path = self.state.view.nodes.items(node);
+        if !self.tree.selected_path().starts_with(&path) {
+            self.tree.select_path(&self.state, &path);
+        }
+    }
+
+    fn shown(&self) -> Shown {
+        Shown { tree: self.tree.snapshot(), flame: self.flame.position(&self.state) }
     }
 
     fn need_function(&mut self) -> Option<FuncId> {
@@ -311,9 +421,9 @@ impl App {
         let text = (!text.is_empty()).then(|| text.to_owned());
         match ask {
             Ask::Filter => {
-                let snapshot = self.tree.snapshot();
+                let shown = self.shown();
                 self.state.set_filter(text);
-                self.update(&snapshot);
+                self.update(&shown);
                 if self.state.tree.weight == 0.0 {
                     self.message = "No samples match the filter: / changes it".into();
                 }
@@ -328,6 +438,13 @@ impl App {
                     if !selected.is_some_and(|func| self.matching[func]) {
                         let _ = self.tree.go_to_match(&self.matching, true)
                             || self.tree.go_to_match(&self.matching, false);
+                    }
+                    let selected = self.selected().map(|func| func as usize);
+                    if self.place == Place::FlameGraph
+                        && !selected.is_some_and(|func| self.matching[func])
+                    {
+                        let _ = self.flame.go_to_match(&self.state, &self.matching, true)
+                            || self.flame.go_to_match(&self.state, &self.matching, false);
                     }
                     let functions = count_text(self.functions.rows.len(), "function");
                     let nodes = count_text(count, "call node");
@@ -367,29 +484,32 @@ impl App {
                 if index > 0 {
                     selection.threads = vec![index - 1];
                 }
-                let snapshot = self.tree.snapshot();
+                let shown = self.shown();
                 self.state.select(selection);
-                self.update(&snapshot);
+                self.update(&shown);
             }
         }
     }
 
     fn transform(&mut self, command: Command) {
         let Some(func) = self.need_function() else { return };
-        let inverted = self.tree.is_inverted();
+        let in_graph = self.place == Place::FlameGraph;
+        let inverted = self.tree.is_inverted() && !in_graph;
+        let shown = self.shown();
+        let path = if in_graph { &shown.flame.selected } else { &self.tree.selected_path() };
         let transform = match command {
-            Command::FocusNode | Command::MergeNode if self.place != Place::CallTree => {
-                self.message = "Only the call tree has call nodes".into();
+            Command::FocusNode | Command::MergeNode
+                if !in_graph && self.place != Place::CallTree =>
+            {
+                self.message = "Only the call tree and flame graph have call nodes".into();
                 return;
             }
-            Command::FocusNode => {
-                Transform::FocusNode { path: self.tree.selected_path(), inverted }
-            }
+            Command::FocusNode => Transform::FocusNode { path: path.clone(), inverted },
             Command::MergeNode if inverted => {
                 self.message = "Call nodes can't be merged in an inverted tree".into();
                 return;
             }
-            Command::MergeNode => Transform::MergeNode(self.tree.selected_path()),
+            Command::MergeNode => Transform::MergeNode(path.clone()),
             Command::FocusFunction => Transform::FocusFunction(func),
             Command::MergeFunction => Transform::MergeFunction(func),
             Command::DropFunction => Transform::DropFunction(func),
@@ -405,10 +525,12 @@ impl App {
                 }
             },
         };
-        let before = self.tree.snapshot();
-        let after = before.transformed(&self.state, &transform);
+        let after = Shown {
+            tree: shown.tree.transformed(&self.state, &transform),
+            flame: shown.flame.transformed(&self.state, &transform),
+        };
         self.state.push_transform(transform);
-        self.history.push(Some(before));
+        self.history.push(Some(shown));
         self.update(&after);
         if self.state.tree.weight == 0.0 {
             self.message = "No samples are left: DEL undoes this".into();
@@ -422,15 +544,16 @@ impl App {
         }
         let before = self.history[count].take();
         self.history.truncate(count);
-        let snapshot = before.unwrap_or_else(|| self.tree.snapshot());
+        let shown = before.unwrap_or_else(|| self.shown());
         self.state.truncate_transforms(count);
-        self.update(&snapshot);
+        self.update(&shown);
     }
 
     /// Update the views after a change of the samples or stacks shown.
-    fn update(&mut self, snapshot: &Snapshot) {
+    fn update(&mut self, shown: &Shown) {
         self.match_search();
-        self.tree.restore(&self.state, snapshot);
+        self.tree.restore(&self.state, &shown.tree);
+        self.flame.restore(&self.state, &shown.flame);
         self.functions.update(&self.state, self.search.as_ref().map(|_| &*self.matching));
         if let Some(callers) = self.callers.take() {
             let func = callers.func;

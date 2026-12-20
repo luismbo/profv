@@ -4,7 +4,7 @@ use crate::tables::Cursor;
 use model::inverted::InvertedTree;
 use model::state::State;
 use model::view::Transform;
-use model::{FuncId, PathTable};
+use model::{FuncId, PathTable, Profile};
 use std::collections::{HashMap, HashSet};
 
 /// Trees can have millions of nodes, and inverted ones many more.
@@ -39,27 +39,35 @@ pub struct Snapshot {
 impl Snapshot {
     /// Where things are after `transform`.
     pub fn transformed(&self, state: &State, transform: &Transform) -> Self {
-        let apply = |path: &[FuncId]| {
-            let mut stack = path.to_vec();
-            if self.inverted {
-                stack.reverse();
-            }
-            // What doesn't have the function may be there all the same, in an
-            // inverted tree.
-            let Some(mut stack) = transform.apply(&state.profile, stack) else {
-                return path.to_vec();
-            };
-            if self.inverted {
-                stack.reverse();
-            }
-            stack
-        };
+        let apply =
+            |path: &[FuncId]| transformed_path(&state.profile, transform, path, self.inverted);
         let mut expanded = PathTable::default();
         for id in 0..self.expanded.len() {
             expanded.intern_path(apply(&self.expanded.items(id as u32)));
         }
         Snapshot { inverted: self.inverted, expanded, selected: apply(&self.selected) }
     }
+}
+
+/// Where the node at `path` is after `transform`.
+pub fn transformed_path(
+    profile: &Profile,
+    transform: &Transform,
+    path: &[FuncId],
+    inverted: bool,
+) -> Vec<FuncId> {
+    let mut stack = path.to_vec();
+    if inverted {
+        stack.reverse();
+    }
+    // What doesn't have the function may be there all the same.
+    let Some(mut stack) = transform.apply(profile, stack) else {
+        return path.to_vec();
+    };
+    if inverted {
+        stack.reverse();
+    }
+    stack
 }
 
 /// The steps of `CycleTree`, as in Org mode.
@@ -293,9 +301,14 @@ impl TreeView {
                 pending.extend(children.into_iter().map(|child| (child, path)));
             }
         }
-        // Make sure that the selected one is visible.
+        self.select_path(state, &snapshot.selected);
+    }
+
+    /// Select the node at `path`, or its nearest caller there is, expanding
+    /// what is needed to see it.
+    pub fn select_path(&mut self, state: &State, path: &[FuncId]) {
         let mut selected = None;
-        for &func in &snapshot.selected {
+        for &func in path {
             let children = self.children(state, selected);
             let Some(id) = children.into_iter().find(|&id| self.func(state, id) == func) else {
                 break;

@@ -66,6 +66,23 @@ impl Chart {
     /// A flame graph, in the unit of the samples, without the calls that have fewer
     /// than `least`.
     pub fn flame_graph(tree: &CallTree, least: f64) -> Self {
+        Self::flame_graph_in(tree, least, &(0.0..tree.weight))
+    }
+
+    /// Where `node` is in the flame graph of `tree`.
+    pub fn flame_span(view: &View, tree: &CallTree, node: NodeId) -> Range<f64> {
+        let mut start = 0.0;
+        let mut next = Some(node);
+        while let Some(id) = next {
+            next = view.nodes.get(id).prefix;
+            let before = tree.children(next).into_iter().take_while(|&other| other != id);
+            start += before.map(|other| tree.total[other as usize]).sum::<f64>();
+        }
+        start..start + tree.total[node as usize]
+    }
+
+    /// The part of a flame graph that is in `range`, with whole boxes.
+    pub fn flame_graph_in(tree: &CallTree, least: f64, range: &Range<f64>) -> Self {
         let mut rows: Vec<Vec<Span>> = Vec::new();
         let mut level = vec![(None, 0.0)];
         while !level.is_empty() {
@@ -79,8 +96,13 @@ impl Chart {
                         break;
                     }
                     let end = start + total;
-                    row.push(Span { start, end, node });
-                    next.push((Some(node), start));
+                    if start >= range.end {
+                        break;
+                    }
+                    if end > range.start {
+                        row.push(Span { start, end, node });
+                        next.push((Some(node), start));
+                    }
                     start = end;
                 }
             }

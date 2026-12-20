@@ -2,6 +2,7 @@
 
 mod app;
 mod draw;
+mod flame;
 mod keys;
 mod tables;
 #[cfg(test)]

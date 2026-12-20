@@ -285,3 +285,110 @@ fn mouse() {
     app.mouse(click(25));
     assert_eq!(names(&mut app)[1], "  ▸ parse *");
 }
+
+/// Like `names`, for the boxes of the flame graph.
+fn boxes(app: &mut App) -> Vec<String> {
+    let lines = screen_of(app, 60, 12);
+    let details = lines.iter().position(|line| line.contains("self")).unwrap();
+    lines[details + 1..11].iter().filter(|line| !line.is_empty()).cloned().collect()
+}
+
+#[test]
+fn flame_graph() {
+    let mut app = example();
+    press(&mut app, "2");
+    let lines = screen_of(&mut app, 60, 12);
+    assert_eq!(lines[0], " Flame graph: 6 samples, all 2 threads");
+    assert_eq!(lines[1], " 4 66.7%, self 0 0.0%  main");
+    assert_eq!(lines[2], format!("{:<40}run", "main"));
+    assert_eq!(lines[3], format!("{:<30}{:<10}libwait", "parse", "alloc"));
+    assert_eq!(lines[4], format!("{:<20}{:<20}libpoll", "read", "alloc"));
+    // Down to the main callee, aside to another caller's, and up.
+    press(&mut app, "n n");
+    assert_eq!(screen_of(&mut app, 60, 12)[1], " 2 33.3%, self 2 33.3%  read");
+    press(&mut app, "<right> <right> p");
+    assert_eq!(screen_of(&mut app, 60, 12)[1], " 2 33.3%, self 1 16.7%  libwait");
+    press(&mut app, "RET");
+    assert_eq!(boxes(&mut app), ["run", "libwait", "libpoll"]);
+    press(&mut app, "RET");
+    assert!(app.message.contains("u zooms out"));
+    // The caller has the same samples, so this shows everything.
+    press(&mut app, "u");
+    assert_eq!(boxes(&mut app)[0], lines[2]);
+    press(&mut app, "u");
+    assert!(app.message.contains("whole graph"));
+    press(&mut app, "[");
+    assert_eq!(boxes(&mut app)[0], "run");
+    press(&mut app, "] i");
+    let lines = screen_of(&mut app, 60, 12);
+    assert_eq!(lines[10], format!("{:<40}run", "main"));
+    press(&mut app, "n");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("run"));
+}
+
+#[test]
+fn flame_graph_follows_other_views_and_transforms() {
+    let mut app = example();
+    let label = |app: &App| app.state.label(app.selected().unwrap()).to_owned();
+    press(&mut app, "n n n 2");
+    assert_eq!(label(&app), "alloc");
+    // Focusing on this call leaves only it, and undoing that goes back.
+    press(&mut app, "F");
+    assert_eq!(boxes(&mut app), ["alloc"]);
+    press(&mut app, "DEL p d");
+    assert_eq!(app.state.transforms().len(), 1);
+    assert_eq!(app.state.tree.weight, 3.0);
+    assert_eq!(label(&app), "main");
+    press(&mut app, "DEL");
+    assert_eq!(label(&app), "parse");
+    press(&mut app, "<right> 1");
+    assert_eq!(names(&mut app)[4], "    alloc *");
+    press(&mut app, "> 2 RET 3");
+    assert_eq!(label(&app), "run");
+    // What is outside of the zoom shows it all.
+    app.functions.select(app.state.labels.iter().position(|l| l == "read").map(|i| i as u32));
+    press(&mut app, "2");
+    assert_eq!(label(&app), "read");
+    assert!(app.flame.zoom.is_none());
+    press(&mut app, "S");
+    assert!(app.callers.is_some());
+    press(&mut app, "q");
+    assert_eq!(label(&app), "read");
+    press(&mut app, "s p o l l RET");
+    assert_eq!(label(&app), "libpoll");
+    press(&mut app, "M-p");
+    assert!(app.message.contains("No match before"));
+}
+
+#[test]
+fn flame_graph_edges() {
+    let deep = (0..60).map(|i| format!("f{i}")).collect::<Vec<_>>().join(";");
+    let mut app = app(&[("main", &[&deep])]);
+    press(&mut app, "2 >");
+    assert!(screen_of(&mut app, 60, 12)[9].starts_with("f58") || app.flame.top > 0);
+    assert!(screen_of(&mut app, 60, 12).iter().any(|line| line.starts_with("f59")));
+    press(&mut app, "<");
+    assert!(screen_of(&mut app, 60, 12)[2].starts_with("f0"));
+    for (width, height) in [(1, 1), (5, 3), (30, 5), (80, 8)] {
+        for keys in ["RET", "i > RET", "t", "? ESC", "d", "DEL"] {
+            press(&mut app, keys);
+            screen_of(&mut app, width, height);
+        }
+    }
+    press(&mut app, "< d 2 n <right> RET u");
+    assert!(screen(&mut app).iter().any(|line| line.contains("Nothing to show")));
+    // Clicks select, and then zoom.
+    let mut app = example();
+    press(&mut app, "2");
+    screen_of(&mut app, 60, 12);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 35,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(click);
+    assert_eq!(app.state.label(app.selected().unwrap()), "alloc");
+    app.mouse(click);
+    assert_eq!(boxes(&mut app), ["main", "alloc"]);
+}

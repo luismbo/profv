@@ -263,6 +263,18 @@ fn flame_graph_matches_tree() {
     // Without small calls.
     let chart = Chart::flame_graph(&tree, 10.0);
     assert_eq!(chart.len(), tree.total.iter().filter(|&&t| t >= 10.0).count());
+    // Only a part.
+    let view = plain(&p);
+    let whole = Chart::flame_graph(&tree, 0.0);
+    for span in whole.rows[2].iter().take(20) {
+        let range = Chart::flame_span(&view, &tree, span.node);
+        assert_eq!(range, span.start..span.end);
+        let part = Chart::flame_graph_in(&tree, 0.0, &range);
+        for (row, spans) in part.rows.iter().enumerate() {
+            let inside = |s: &&Span| s.start < range.end && s.end > range.start;
+            assert!(whole.rows[row].iter().filter(inside).eq(spans));
+        }
+    }
 }
 
 #[test]

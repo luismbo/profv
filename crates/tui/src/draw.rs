@@ -33,11 +33,18 @@ impl App {
         ])
         .areas(area);
         self.body = body;
-        let (cursor, count) = self.cursor();
-        cursor.scroll(count, body.height as usize);
+        if self.place == Place::FlameGraph {
+            self.flame.set_width(body.width as usize);
+            self.flame.update(&self.state);
+            self.flame.scroll(&self.state, body.height as usize);
+        } else {
+            let (cursor, count) = self.cursor();
+            cursor.scroll(count, body.height as usize);
+        }
 
         let name = match self.place {
             Place::FunctionList => "Function list",
+            Place::FlameGraph => "Flame graph",
             Place::Callers => "Callers and callees",
             _ if self.tree.is_inverted() => "Inverted call tree",
             _ => "Call tree",
@@ -49,6 +56,7 @@ impl App {
         }
         let (columns, rows) = match self.place {
             Place::FunctionList => self.function_rows(),
+            Place::FlameGraph => self.flame_rows(),
             Place::Callers => self.caller_rows(),
             _ => self.tree_rows(),
         };
@@ -138,6 +146,67 @@ impl App {
         (format!("{:>10} {:>6} {:>10}   Function", "Total", "%", "Self"), rows)
     }
 
+    /// The boxes of the flame graph, below what is selected.
+    fn flame_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let height = self.body.height as usize;
+        let state = &self.state;
+        let Some(selected) = self.flame.selected else { return (String::new(), Vec::new()) };
+        let (own, total) = (state.tree.own[selected as usize], state.tree.total[selected as usize]);
+        let details = format!(
+            " {} {:.1}%, self {} {:.1}%  {}",
+            state.weight_text(total),
+            state.percent(total),
+            state.weight_text(own),
+            state.percent(own),
+            state.label(state.view.func(selected)),
+        );
+        let lines = (0..height).map(|line| {
+            let depth = self.flame.depth_of_line(line, height);
+            let mut spans = Vec::new();
+            let mut column = 0;
+            let mut last_color = None;
+            for cell in self.flame.rows.get(depth).into_iter().flatten() {
+                let func = state.view.func(cell.node);
+                let mut color = self.box_color(func, cell.several);
+                if cell.start > column {
+                    spans.push(Span::raw(" ".repeat(cell.start - column)));
+                } else if last_color == Some(color.0) {
+                    // Set it apart from the one next to it.
+                    color.0 = color.1;
+                }
+                last_color = Some(color.0);
+                column = cell.end;
+                let mut style = Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(color.0));
+                if Some(cell.node) == self.flame.selected {
+                    // Reversed, narrow ones would look like gaps.
+                    style = BOLD.fg(Color::Indexed(231)).bg(Color::Indexed(27));
+                }
+                let text = fit(state.label(func), cell.end - cell.start);
+                spans.push(Span::styled(text, style));
+            }
+            Line::from(spans)
+        });
+        (details, lines.collect())
+    }
+
+    /// The color of a box, of the 256 that terminals have, and another to use
+    /// next to one of the same color.
+    fn box_color(&self, func: FuncId, several: bool) -> (u8, u8) {
+        const GREY: &[u8] = &[250, 247];
+        let searched = self.matching.get(func as usize);
+        let colors: &[u8] = match self.state.profile.funcs[func as usize].kind {
+            _ if several || searched == Some(&false) => GREY,
+            Kind::Code => &[214, 220, 209, 222, 215, 179],
+            Kind::Foreign => &[111, 117, 153, 110],
+            Kind::Assembly => &[116, 80, 152],
+            Kind::Gc => &[176, 182, 213],
+            Kind::Unknown => GREY,
+            Kind::Group => &[114, 150, 157],
+        };
+        let i = func as usize % colors.len();
+        (colors[i], colors[(i + 1) % colors.len()])
+    }
+
     fn function_rows(&mut self) -> (String, Vec<Line<'static>>) {
         let visible = self.visible();
         let selected = self.functions.cursor.selected;
@@ -224,6 +293,7 @@ impl App {
             Some(Panel::Menu { title, groups }) => {
                 let is_on = |command| match command {
                     Command::Invert => Some(self.tree.is_inverted()),
+                    Command::Flip => Some(self.flame.flipped),
                     _ => None,
                 };
                 let mut lines = vec![Line::styled(format!(" {title}"), BAR)];
@@ -269,6 +339,28 @@ impl App {
         frame.render_widget(Paragraph::new(line), area);
         frame.set_cursor_position((area.x + (column as u16).min(area.width - 1), area.y));
     }
+}
+
+/// `name` in exactly `width` columns. Very narrow ones are left blank.
+fn fit(name: &str, width: usize) -> String {
+    let mut text = String::new();
+    if width >= 3 {
+        let whole = Span::raw(name).width() <= width;
+        let room = if whole { width } else { width - 1 };
+        let mut used = 0;
+        for c in name.chars() {
+            used += Span::raw(c.to_string()).width();
+            if used > room {
+                break;
+            }
+            text.push(c);
+        }
+        if !whole {
+            text.push('…');
+        }
+    }
+    let used = Span::raw(text.as_str()).width();
+    text + &" ".repeat(width - used)
 }
 
 /// A menu's groups for `place`, side by side in as many columns as fit.

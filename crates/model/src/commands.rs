@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     CallTree,
+    FlameGraph,
     FunctionList,
     Callers,
     Filter,
@@ -31,6 +32,14 @@ pub enum Command {
     CollapseOrParent,
     Parent,
     Invert,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    ZoomBack,
+    ZoomForward,
+    NextBox,
+    PreviousBox,
+    Flip,
     Sort,
     ShowSelected,
     Back,
@@ -48,6 +57,7 @@ pub enum Command {
 pub enum Place {
     Anywhere,
     CallTree,
+    FlameGraph,
     FunctionList,
     Callers,
 }
@@ -75,6 +85,7 @@ pub const MAIN_MENU: &[Group] = &[
         place: Place::Anywhere,
         items: &[
             item(&["1"], "call tree", Command::CallTree),
+            item(&["2"], "flame graph", Command::FlameGraph),
             item(&["3"], "function list", Command::FunctionList),
             item(&["S"], "callers and callees", Command::Callers),
         ],
@@ -102,6 +113,22 @@ pub const MAIN_MENU: &[Group] = &[
             item(&["u", "^"], "go to caller", Command::Parent),
             item(&["<right>", "+"], "expand, or go to callee", Command::ExpandOrNext),
             item(&["<left>", "-"], "collapse, or go to caller", Command::CollapseOrParent),
+            item(&["M-n"], "next match", Command::NextMatch),
+            item(&["M-p"], "previous match", Command::PreviousMatch),
+        ],
+    },
+    Group {
+        title: "Flame graph",
+        place: Place::FlameGraph,
+        items: &[
+            item(&["RET", "SPC"], "zoom in", Command::ZoomIn),
+            item(&["u", "^"], "zoom out", Command::ZoomOut),
+            item(&["t"], "reset zoom", Command::ResetZoom),
+            item(&["[", "l"], "previous zoom", Command::ZoomBack),
+            item(&["]"], "next zoom", Command::ZoomForward),
+            item(&["<right>", "TAB"], "next box", Command::NextBox),
+            item(&["<left>", "S-TAB"], "previous box", Command::PreviousBox),
+            item(&["i"], "outermost at the bottom", Command::Flip),
             item(&["M-n"], "next match", Command::NextMatch),
             item(&["M-p"], "previous match", Command::PreviousMatch),
         ],
@@ -174,7 +201,7 @@ mod tests {
 
     #[test]
     fn keys_do_not_clash() {
-        for place in [Place::CallTree, Place::FunctionList, Place::Callers] {
+        for place in [Place::CallTree, Place::FlameGraph, Place::FunctionList, Place::Callers] {
             let groups = MAIN_MENU.iter().chain(TRANSFORM_MENU);
             let mut keys: Vec<_> = groups
                 .filter(|g| g.place == Place::Anywhere || g.place == place)
