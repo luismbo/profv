@@ -64,9 +64,10 @@ impl Viewer {
         }
         let inverted = self.tab == Tab::CallTree && self.tree.is_inverted();
         let own = match self.tab {
-            Tab::CallTree => (Command::ExpandAll, "Expand all"),
-            Tab::FlameGraph => (Command::ZoomIn, "Zoom into box"),
-            Tab::StackChart => (Command::ZoomIntoBox, "Zoom into its time"),
+            Tab::CallTree => Some((Command::ExpandAll, "Expand all")),
+            Tab::FlameGraph => Some((Command::ZoomIn, "Zoom into box")),
+            Tab::StackChart => Some((Command::ZoomIntoBox, "Zoom into its time")),
+            _ => None,
         };
         let transforms = TRANSFORMS.iter().filter_map(|(command, text)| {
             let text = match command {
@@ -78,14 +79,16 @@ impl Viewer {
             };
             Some((Action::Run(*command), text))
         });
-        vec![
-            transforms.collect(),
-            vec![(Action::Run(own.0), own.1.into())],
-            vec![
+        let own = own.map(|(command, text)| vec![(Action::Run(command), text.into())]);
+        let parts = [
+            Some(transforms.collect()),
+            own,
+            Some(vec![
                 (Action::Run(Command::CopyName), "Copy function name".into()),
                 (Action::CopyStack, "Copy stack".into()),
-            ],
-        ]
+            ]),
+        ];
+        parts.into_iter().flatten().collect()
     }
 
     pub fn render_menu(

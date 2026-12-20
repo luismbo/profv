@@ -615,13 +615,13 @@ fn marker_chart() {
     let lines = wide(&mut app);
     assert!(lines[0].starts_with(" Marker chart: 5 markers, all 2 threads"));
     assert_eq!(lines[5], " 3.0 ms at 1.0 ms, main  load: x.txt");
-    assert_eq!(lines[6], format!("load    {:10}{:70}load", "", "x.txt"));
-    assert_eq!(lines[7], format!("        {:20}load", ""));
-    assert_eq!(lines[8], format!("GC      {:50}GC", ""));
+    assert_eq!(lines[6], format!("GC      {:50}GC", ""));
+    assert_eq!(lines[7], format!("load    {:10}{:70}load", "", "x.txt"));
+    assert_eq!(lines[8], format!("        {:20}load", ""));
     assert!(lines[9].starts_with("tick"));
     press(&mut app, "<right>");
     assert_eq!(wide(&mut app)[5], " 2.0 ms+ at 8.0 ms, main  load");
-    press(&mut app, "n n");
+    press(&mut app, "p");
     assert_eq!(wide(&mut app)[5], " 1.0 ms at 5.0 ms, every thread  GC");
     press(&mut app, "SPC");
     wide(&mut app);
@@ -634,7 +634,7 @@ fn marker_chart() {
     press(&mut app, "u");
     assert_eq!(wide(&mut app)[5], " 1.0 ms at 5.0 ms, every thread  GC");
     // An instant has no time to show.
-    press(&mut app, "n RET");
+    press(&mut app, "n n n RET");
     assert!(app.message.contains("no time"));
     press(&mut app, "f");
     assert!(app.message.contains("no function"));
@@ -692,9 +692,9 @@ fn charts_fit_small_screens_and_clicks_select() {
     let mut app = marked();
     press(&mut app, "5");
     wide(&mut app);
-    app.mouse(click(8 + 25, 7));
+    app.mouse(click(8 + 25, 8));
     assert_eq!(app.markers.selected(), Some(1));
-    app.mouse(click(8 + 25, 7));
+    app.mouse(click(8 + 25, 8));
     wide(&mut app);
     assert_eq!(app.state.selection().range, Some(2.0..6.0));
     let mut app = marked();

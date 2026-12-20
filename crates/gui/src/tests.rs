@@ -622,6 +622,72 @@ fn an_empty_profile() {
 }
 
 #[test]
+fn the_function_list() {
+    let mut s = screen();
+    s.keys("3");
+    let names = |s: &Screen| {
+        s.read(|v| v.functions.rows.iter().map(|row| v.state.label(row.func)).collect::<String>())
+    };
+    assert_eq!(names(&s), "abdec");
+    s.keys("down");
+    let sandwich = |s: &Screen| {
+        s.read(|v| {
+            let sandwich = v.sandwich.as_ref().unwrap();
+            (v.state.label(sandwich.func).to_owned(), sandwich.callers.flame.rows.len())
+        })
+    };
+    assert_eq!(sandwich(&s), ("b".into(), 2));
+    s.keys("O");
+    assert_eq!(names(&s), "abcde");
+    // Transforms are of the function selected.
+    s.keys("f");
+    assert_eq!(s.read(|v| v.state.transforms().len()), 1);
+    assert_eq!(names(&s), "bc");
+    assert_eq!(sandwich(&s), ("b".into(), 1));
+}
+
+#[test]
+fn the_marker_chart() {
+    let mut s = screen();
+    s.keys("5");
+    let (x, top) = (s.in_track(0, 0.7).x, s.read(|v| v.marker_views.bounds.top()));
+    // Below the title of its kind.
+    let at = point(x, top + px(24.0));
+    s.go(at, false);
+    let tooltip = s.read(|v| v.marker_tooltip().map(|(amount, name, _)| (amount, name)));
+    assert_eq!(tooltip, Some(("20ms".into(), "GC".into())));
+    s.go(point(x, top + px(8.0)), false);
+    assert_eq!(s.read(|v| v.marker_tooltip()), None);
+    s.press(at, MouseButton::Left, Modifiers::default());
+    s.event(MouseUpEvent {
+        position: at,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+    });
+    assert_eq!(s.shown(), Some((60.0, 80.0)));
+    s.keys("u");
+    assert_eq!(s.shown(), None);
+    s.keys("enter");
+    assert_eq!(s.shown(), Some((60.0, 80.0)));
+}
+
+#[test]
+fn the_marker_table() {
+    let mut s = screen();
+    s.keys("6 / x enter");
+    assert_eq!(s.read(|v| v.markers.rows.len()), 0);
+    s.keys("/ backspace enter");
+    assert_eq!(s.read(|v| v.markers.rows.len()), 1);
+    // The filter of stacks is another.
+    assert_eq!(s.read(|v| v.state.filter().map(str::to_owned)), None);
+    s.keys("space");
+    assert_eq!(s.shown(), Some((60.0, 80.0)));
+    s.keys("u {");
+    assert_eq!(s.shown(), Some((0.0, 60.0)));
+}
+
+#[test]
 fn pictures() {
     let (Some(directory), Some(file)) = (std::env::var_os("PICTURES"), std::env::var_os("PROFILE"))
     else {
@@ -647,4 +713,12 @@ fn pictures() {
     s.keys("4");
     s.go(point(bounds.left() + px(600.0), bounds.top() + px(70.0)), false);
     s.picture(&directory.join("stack.png"));
+    s.keys("3 down down");
+    let callees = s.read(|v| v.sandwich.as_ref().map(|s| s.callees.flame.rows.len()));
+    assert!(callees.is_some());
+    s.picture(&directory.join("functions.png"));
+    s.keys("5");
+    s.picture(&directory.join("markers.png"));
+    s.keys("6 down");
+    s.picture(&directory.join("table.png"));
 }

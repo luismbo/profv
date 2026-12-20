@@ -1,9 +1,9 @@
 //! Markers, such as garbage collections, in a chart and in a table.
 
-use model::cursor::Cursor;
-use model::state::State;
-use model::view::matches;
-use model::{Marker, MarkerKind, Profile};
+use crate::cursor::Cursor;
+use crate::state::State;
+use crate::view::matches;
+use crate::{Marker, MarkerKind, Profile};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -57,15 +57,18 @@ fn shown(state: &State, search: Option<&str>) -> Vec<usize> {
 }
 
 /// Put `markers`, in order of time, in lanes where they don't overlap. If
-/// `by_name`, those of each name have their own.
-fn lanes(profile: &Profile, markers: &[usize], by_name: bool) -> Vec<Lane> {
+/// `by_name`, those of each name have their own, with those of each kind
+/// together: first collections of garbage, then traces, then the others.
+pub fn lanes(profile: &Profile, markers: &[usize], by_name: bool) -> Vec<Lane> {
     let mut groups: Vec<Vec<(f64, Lane)>> = Vec::new();
+    let mut kinds: Vec<MarkerKind> = Vec::new();
     let mut of_name: HashMap<&str, usize> = HashMap::new();
     for &i in markers {
         let marker = &profile.markers[i];
         let name = if by_name { marker.name.as_str() } else { "" };
         let group = *of_name.entry(name).or_insert_with(|| {
             groups.push(Vec::new());
+            kinds.push(marker.kind);
             groups.len() - 1
         });
         let group = &mut groups[group];
@@ -83,7 +86,20 @@ fn lanes(profile: &Profile, markers: &[usize], by_name: bool) -> Vec<Lane> {
             None => {}
         }
     }
-    groups.into_iter().flatten().map(|(_, lane)| lane).collect()
+    let mut groups: Vec<_> = kinds.into_iter().zip(groups).collect();
+    if by_name {
+        groups.sort_by_key(|(kind, _)| kind_order(*kind));
+    }
+    groups.into_iter().flat_map(|(_, group)| group).map(|(_, lane)| lane).collect()
+}
+
+/// Where markers of `kind` go among others.
+pub fn kind_order(kind: MarkerKind) -> usize {
+    match kind {
+        MarkerKind::Gc => 0,
+        MarkerKind::Trace => 1,
+        MarkerKind::User => 2,
+    }
 }
 
 /// The lanes of markers of `thread`, or of all threads, that `state` shows, to
@@ -176,11 +192,16 @@ impl Markers {
     }
 
     pub fn cycle_sort(&mut self, profile: &Profile) {
-        self.sort = match self.sort {
+        let sort = match self.sort {
             Sort::Start => Sort::Duration,
             Sort::Duration => Sort::Name,
             Sort::Name => Sort::Start,
         };
+        self.set_sort(profile, sort);
+    }
+
+    pub fn set_sort(&mut self, profile: &Profile, sort: Sort) {
+        self.sort = sort;
         let selected = self.selected();
         self.sort_rows(profile);
         selected.map(|i| self.select(i));
@@ -239,14 +260,5 @@ pub fn text(marker: &Marker, with_name: bool) -> String {
         Some(details) if with_name => format!("{}: {details}", marker.name),
         Some(details) => details.clone(),
         None => marker.name.clone(),
-    }
-}
-
-/// The color of a marker's box, of the 256 that terminals have.
-pub fn color(kind: MarkerKind) -> u8 {
-    match kind {
-        MarkerKind::Gc => 176,
-        MarkerKind::Trace => 111,
-        MarkerKind::User => 114,
     }
 }

@@ -149,16 +149,24 @@ pinned, and code that uses it stays in the `gui` crate.
    with tooltips and the same selection as the tree. Boxes of the flame graph
    can be zoomed into, as in the TUI, which the Firefox Profiler can't do. The
    stack chart shows one thread, zooms with Control or Shift and the wheel, and
-   moves by dragging. Still to do: markers, function list, sidebar, tooltips of
-   the timeline, and hiding tracks.
+   moves by dragging. The function list sorts by clicking its columns, and has
+   flame graphs of the callers and callees of the function selected. The
+   marker chart puts markers by kind, then by name, with tooltips; the marker
+   table sorts by start, duration or name; both have their own filter, and
+   zoom into or select a marker's time. Still to do: sidebar, tooltips of the
+   timeline, hiding tracks, and markers above the stack chart.
    `gui-bench FILE` replaces the prototype: it uses the window and times it. In
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph
-   of the thread again. Hovering the flame graph or the stack chart takes 17
-   ms, zooming the stack chart 21 ms, and selecting time with the flame graph
-   shown 27 ms. The window takes 450 to 550 ms to show, and uses no CPU
-   when idle. Pauses of 200 ms every 30 frames or so remain, even with 535
-   samples. Tests use the window without a screen, and can draw pictures of it.
+   of the thread again. Hovering the flame graph, the stack chart or the marker
+   chart (50,000 markers) takes 17 ms, zooming the stack chart 21 ms, and
+   selecting time with the flame graph shown 27 ms. Moving in the function
+   list takes 33 ms, mostly to draw again which samples of the timeline have
+   the function: that is slow without a time selection, in the tree too. The
+   window takes 450 to 550 ms to show, and uses no CPU when idle. Pauses of
+   200 ms every 30 frames or so remain, even with 535 samples, and come more
+   often when frames are slow. Tests use the window without a screen, and can
+   draw pictures of it.
 5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,
    source and assembly; opening a profile in the Firefox Profiler's web page.
 

@@ -1,7 +1,9 @@
 //! A window to explore a profile, alike the Firefox Profiler.
 
+mod functions;
 mod graphs;
 mod input;
+mod markers;
 mod menu;
 mod paint;
 #[cfg(test)]

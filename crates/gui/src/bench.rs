@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const FRAMES: usize = 200;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Step {
     Hover,
     SelectTime,
@@ -27,9 +27,12 @@ enum Step {
     HoverStackChart,
     /// With the wheel.
     ZoomStackChart,
+    /// Which draws the callers and callees of each function.
+    MoveInFunctionList,
+    HoverMarkerChart,
 }
 
-const STEPS: [Step; 7] = [
+const STEPS: [Step; 9] = [
     Step::Hover,
     Step::SelectTime,
     Step::MoveInTree,
@@ -37,6 +40,8 @@ const STEPS: [Step; 7] = [
     Step::SelectTimeInFlameGraph,
     Step::HoverStackChart,
     Step::ZoomStackChart,
+    Step::MoveInFunctionList,
+    Step::HoverMarkerChart,
 ];
 
 impl Step {
@@ -49,6 +54,8 @@ impl Step {
         match self {
             Step::HoverFlameGraph => Some("2"),
             Step::HoverStackChart => Some("4"),
+            Step::MoveInFunctionList => Some("3"),
+            Step::HoverMarkerChart => Some("5"),
             _ => None,
         }
     }
@@ -114,7 +121,7 @@ impl Bench {
                 let moved = MouseMoveEvent { position: at, pressed_button, modifiers };
                 window.dispatch_event(moved.to_platform_input(), cx);
             }
-            Step::HoverFlameGraph | Step::HoverStackChart => {
+            Step::HoverFlameGraph | Step::HoverStackChart | Step::HoverMarkerChart => {
                 let height = window.viewport_size().height;
                 let y = height * (0.9 - 0.3 * (phase * 5.0).sin().abs() as f32);
                 let position = point(at.x, y);
@@ -131,8 +138,9 @@ impl Bench {
                 };
                 window.dispatch_event(wheel.to_platform_input(), cx);
             }
-            Step::MoveInTree => {
-                let key = if self.frame < FRAMES / 2 { "right" } else { "up" };
+            Step::MoveInTree | Step::MoveInFunctionList => {
+                let first = if step == Step::MoveInTree { "right" } else { "down" };
+                let key = if self.frame < FRAMES / 2 { first } else { "up" };
                 window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
             }
         }

@@ -33,7 +33,7 @@ pub fn percent_text(percent: f64) -> String {
 }
 
 /// The titles of the columns, such as "Total (samples)".
-fn titles(mode: Mode, unit: Unit) -> (&'static str, &'static str) {
+pub fn titles(mode: Mode, unit: Unit) -> (&'static str, &'static str) {
     match (unit, mode) {
         (Unit::Samples, _) => ("Total (samples)", "Self"),
         (Unit::Bytes, _) => ("Total Size (bytes)", "Self (bytes)"),

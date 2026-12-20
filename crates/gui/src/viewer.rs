@@ -1,7 +1,9 @@
 //! The window of a profile: what it shows, and what keys and the mouse do.
 
+use crate::functions::Sandwich;
 use crate::graphs::Graphs;
 use crate::input::{InputEvent, TextInput};
+use crate::markers::MarkerViews;
 use crate::menu::{self, Menu};
 use crate::paint::{SCROLL_BAR, scroll_thumb, scrolled_at};
 use crate::theme::{FONT_SIZE, ROW, Theme, font_name};
@@ -15,6 +17,8 @@ use gpui::{
 };
 use model::commands::{Command, MAIN_MENU, Place, TRANSFORM_MENU, find};
 use model::flame::Position;
+use model::functions::{FunctionList, Sort};
+use model::markers::Markers;
 use model::state::{Selection, State};
 use model::text::{brief_length, count_text};
 use model::treeview::{Snapshot, TreeView};
@@ -25,23 +29,40 @@ const SPLITTER: f32 = 5.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tab {
     CallTree,
+    FunctionList,
     FlameGraph,
     StackChart,
+    MarkerChart,
+    MarkerTable,
 }
 
 impl Tab {
-    const ALL: [(Tab, Command, &str); 3] = [
+    const ALL: [(Tab, Command, &str); 6] = [
         (Tab::CallTree, Command::CallTree, "Call Tree"),
+        (Tab::FunctionList, Command::FunctionList, "Function List"),
         (Tab::FlameGraph, Command::FlameGraph, "Flame Graph"),
         (Tab::StackChart, Command::StackChart, "Stack Chart"),
+        (Tab::MarkerChart, Command::MarkerChart, "Marker Chart"),
+        (Tab::MarkerTable, Command::MarkerTable, "Marker Table"),
     ];
 
     fn place(self) -> Place {
         match self {
             Tab::CallTree => Place::CallTree,
+            Tab::FunctionList => Place::FunctionList,
             Tab::FlameGraph => Place::FlameGraph,
             Tab::StackChart => Place::StackChart,
+            Tab::MarkerChart => Place::MarkerChart,
+            Tab::MarkerTable => Place::MarkerTable,
         }
+    }
+
+    pub fn is_graph(self) -> bool {
+        matches!(self, Tab::FlameGraph | Tab::StackChart)
+    }
+
+    fn of_markers(self) -> bool {
+        matches!(self, Tab::MarkerChart | Tab::MarkerTable)
     }
 }
 
@@ -94,6 +115,15 @@ pub struct Viewer {
     /// Of the last box that the mouse was on.
     pub breakdown: Option<Breakdown>,
     pub tree: TreeView,
+    pub functions: FunctionList,
+    /// What `functions` are of: the version of the view and the samples.
+    pub functions_of: Option<(u64, Selection)>,
+    pub function_list: UniformListScrollHandle,
+    pub sandwich: Option<Sandwich>,
+    pub markers: Markers,
+    pub marker_views: MarkerViews,
+    pub marker_filter: Entity<TextInput>,
+    pub marker_list: UniformListScrollHandle,
     pub timeline: Timeline,
     pub filter: Entity<TextInput>,
     pub focus: FocusHandle,
@@ -144,11 +174,21 @@ impl Viewer {
             InputEvent::Done => window.focus(&this.focus, cx),
         })
         .detach();
+        let marker_filter = cx.new(|cx| TextInput::new("Enter filter terms (/)", cx));
+        cx.subscribe_in(&marker_filter, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => cx.notify(),
+            InputEvent::Done => window.focus(&this.focus, cx),
+        })
+        .detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let timeline = Timeline::new(&state.profile);
         let threads = first_thread(&timeline, &state.profile);
         state.select(Selection { threads, range: None });
         let tree = TreeView::new(&state, false);
+        let mut functions = FunctionList::new(&state, None);
+        functions.set_sort(&state, Sort::Total);
+        functions.cursor.selected = 0;
+        let markers = Markers::new(&state);
         let warnings = &state.profile.warnings;
         Viewer {
             message: (!warnings.is_empty()).then(|| warnings.join(" ")),
@@ -158,6 +198,14 @@ impl Viewer {
             path: Vec::new(),
             breakdown: None,
             tree,
+            functions,
+            functions_of: None,
+            function_list: UniformListScrollHandle::new(),
+            sandwich: None,
+            markers,
+            marker_views: MarkerViews::default(),
+            marker_filter,
+            marker_list: UniformListScrollHandle::new(),
             timeline,
             filter,
             focus,
@@ -227,11 +275,22 @@ impl Viewer {
     /// What commands are about: a function, the path to it, and whether that
     /// is of an inverted tree.
     pub fn target(&self) -> Option<(FuncId, Vec<FuncId>, bool)> {
-        if self.tab == Tab::CallTree {
-            let func = self.tree.selected()?.func;
-            return Some((func, self.tree.selected_path(), self.tree.is_inverted()));
+        match self.tab {
+            Tab::CallTree => {
+                let func = self.tree.selected()?.func;
+                Some((func, self.tree.selected_path(), self.tree.is_inverted()))
+            }
+            Tab::FunctionList => {
+                // Of all of its calls, the one with most samples.
+                let func = self.functions.selected()?;
+                let node = self.state.main_node(func)?;
+                Some((func, self.state.view.nodes.items(node), false))
+            }
+            Tab::MarkerChart | Tab::MarkerTable => None,
+            Tab::FlameGraph | Tab::StackChart => {
+                Some((*self.path.last()?, self.path.clone(), false))
+            }
         }
-        Some((*self.path.last()?, self.path.clone(), false))
     }
 
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
@@ -313,8 +372,12 @@ impl Viewer {
     // Commands
 
     /// Scroll the tree to show the selected row.
-    fn show_selected(&mut self) {
+    pub fn show_selected(&mut self) {
         self.graphs.reveal = true;
+        self.marker_views.reveal = true;
+        let function = self.functions.cursor.selected;
+        self.function_list.scroll_to_item(function, ScrollStrategy::Nearest);
+        self.marker_list.scroll_to_item(self.markers.cursor.selected, ScrollStrategy::Nearest);
         self.list.scroll_to_item(self.tree.cursor.selected, ScrollStrategy::Nearest);
         let width = self.names_width();
         if let Some(row) = self.tree.selected() {
@@ -330,9 +393,22 @@ impl Viewer {
         (width - crate::tree::NAMES).max(0.0)
     }
 
-    /// How many whole rows of the tree are shown.
-    fn page(&self) -> isize {
-        let height = self.list.0.borrow().base_handle.bounds().size.height;
+    /// The list of the tab shown, if it has one, and how many rows it has.
+    fn shown_list(&self) -> Option<(&UniformListScrollHandle, usize)> {
+        match self.tab {
+            Tab::CallTree => Some((&self.list, self.tree.rows.len())),
+            Tab::FunctionList => Some((&self.function_list, self.functions.rows.len())),
+            Tab::MarkerTable => Some((&self.marker_list, self.markers.rows.len())),
+            _ => None,
+        }
+    }
+
+    /// How many whole rows of the list are shown.
+    pub fn page(&self) -> isize {
+        let height = match self.tab {
+            Tab::MarkerChart => self.marker_views.bounds.size.height,
+            _ => self.tree_bounds().size.height,
+        };
         ((height / ROW) as isize - 1).max(1)
     }
 
@@ -342,13 +418,14 @@ impl Viewer {
         cx.notify();
         self.update_path();
         match command {
-            Command::CallTree | Command::FlameGraph | Command::StackChart => {
+            _ if Tab::ALL.iter().any(|tab| tab.1 == command) => {
                 let tab = Tab::ALL.iter().find(|tab| tab.1 == command);
                 return self.show_tab(tab.map_or(self.tab, |tab| tab.0));
             }
             Command::Filter => {
-                window.focus(&self.filter.read(cx).focus.clone(), cx);
-                return self.filter.update(cx, |filter, cx| filter.select_all(cx));
+                let filter = if self.tab.of_markers() { &self.marker_filter } else { &self.filter };
+                window.focus(&filter.read(cx).focus.clone(), cx);
+                return filter.update(cx, |filter, cx| filter.select_all(cx));
             }
             Command::UndoTransform => {
                 return match self.history.len() {
@@ -365,10 +442,15 @@ impl Viewer {
                 return;
             }
             _ if menu::is_transform(command) => return self.transform(command),
-            _ if self.tab != Tab::CallTree => {
+            _ if self.tab.is_graph() => {
                 self.run_in_graph(command);
                 return;
             }
+            _ if self.tab.of_markers() => {
+                self.run_in_markers(command, cx);
+                return;
+            }
+            _ if self.tab == Tab::FunctionList => return self.run_in_functions(command),
             _ => {}
         }
         let rows = self.tree.rows.len();
@@ -397,6 +479,24 @@ impl Viewer {
             _ => return,
         }
         self.changed_selection();
+    }
+
+    fn run_in_functions(&mut self, command: Command) {
+        self.update_functions();
+        let rows = self.functions.rows.len();
+        let page = self.page();
+        let cursor = &mut self.functions.cursor;
+        match command {
+            Command::Down => cursor.go(1, rows),
+            Command::Up => cursor.go(-1, rows),
+            Command::PageDown => cursor.go(page, rows),
+            Command::PageUp => cursor.go(-page, rows),
+            Command::First => cursor.selected = 0,
+            Command::Last => cursor.selected = rows.saturating_sub(1),
+            Command::Sort => self.functions.cycle_sort(&self.state),
+            _ => return,
+        }
+        self.show_selected();
     }
 
     /// Copy the functions from the selected one to the outermost.
@@ -570,7 +670,12 @@ impl Viewer {
     fn on_drag_end(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
         let drag = self.drag.take();
         if let Some(Drag::Graph { moved, .. }) = drag {
-            if moved {
+            if self.tab == Tab::MarkerChart {
+                self.marker_views.mouse = Some(e.position);
+                if !moved {
+                    self.click_marker(e.position, e.click_count);
+                }
+            } else if moved {
                 self.graphs.mouse = Some(e.position);
             } else {
                 self.click_graph_box(e.position, e.click_count);
@@ -598,28 +703,31 @@ impl Viewer {
     }
 
     fn tree_bounds(&self) -> Bounds<Pixels> {
-        self.list.0.borrow().base_handle.bounds()
+        let list = self.shown_list().map_or(&self.list, |(list, _)| list);
+        list.0.borrow().base_handle.bounds()
     }
 
     fn scroll_tree(&mut self, position: Point<Pixels>, offset: f32) {
-        let bounds = self.tree_bounds();
+        let Some((list, rows)) = self.shown_list() else { return };
+        let bounds = list.0.borrow().base_handle.bounds();
         let shown = bounds.size.height.as_f32();
         let at = (position.y - bounds.top()).as_f32() - offset;
-        let content = self.tree.rows.len() as f32 * ROW.as_f32();
-        let handle = &self.list.0.borrow().base_handle;
+        let content = rows as f32 * ROW.as_f32();
+        let handle = &list.0.borrow().base_handle;
         let y = px(-scrolled_at(at, shown, shown, content));
         handle.set_offset(gpui::point(handle.offset().x, y));
     }
 
     /// Start scrolling if the mouse is on the scroll bar of the tree.
     pub fn on_tree_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let bounds = self.tree_bounds();
+        let Some((list, rows)) = self.shown_list() else { return };
+        let bounds = list.0.borrow().base_handle.bounds();
         if e.position.x < bounds.right() - SCROLL_BAR {
             return;
         }
         let shown = bounds.size.height.as_f32();
-        let content = self.tree.rows.len() as f32 * ROW.as_f32();
-        let scrolled = -self.list.0.borrow().base_handle.offset().y.as_f32();
+        let content = rows as f32 * ROW.as_f32();
+        let scrolled = -list.0.borrow().base_handle.offset().y.as_f32();
         if let Some((start, length)) = scroll_thumb(shown, shown, content, scrolled) {
             let at = (e.position.y - bounds.top()).as_f32();
             let inside = at >= start && at < start + length;
@@ -781,6 +889,7 @@ impl Viewer {
     fn render_settings(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let inverted = self.tree.is_inverted();
         let several = self.state.selection().threads.len() > 1;
+        let markers = self.tab.of_markers();
         let only = (several && self.tab == Tab::StackChart).then(|| {
             let thread = &self.state.profile.threads[self.chart_thread()];
             format!("Shows only “{}” of the threads selected", thread.name)
@@ -817,8 +926,12 @@ impl Viewer {
             })
             .children(only.map(|only| div().px(px(11.0)).text_color(theme.dim_text).child(only)))
             .child(div().flex_1())
-            .child("Filter stacks:")
-            .child(div().w(px(300.0)).h(px(20.0)).mx(px(4.0)).child(self.filter.clone()))
+            .child(if markers { "Filter Markers:" } else { "Filter stacks:" })
+            .child(div().w(px(300.0)).h(px(20.0)).mx(px(4.0)).child(if markers {
+                self.marker_filter.clone()
+            } else {
+                self.filter.clone()
+            }))
     }
 
     fn render_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -986,10 +1099,17 @@ impl Render for Viewer {
             })
             .child(self.render_tabs(&theme, cx))
             .child(self.render_settings(&theme, cx))
-            .child(bar(24.0, &theme).bg(theme.raised).child(self.render_transforms(&theme, cx)))
+            .when(!self.tab.of_markers(), |this| {
+                this.child(
+                    bar(24.0, &theme).bg(theme.raised).child(self.render_transforms(&theme, cx)),
+                )
+            })
             .child(match self.tab {
                 Tab::CallTree => self.render_tree(theme, window, cx).into_any_element(),
-                _ => self.render_graph(theme, cx),
+                Tab::FunctionList => self.render_functions(theme, window, cx),
+                Tab::FlameGraph | Tab::StackChart => self.render_graph(theme, cx),
+                Tab::MarkerChart => self.render_marker_chart(theme, cx),
+                Tab::MarkerTable => self.render_marker_table(theme, window, cx),
             })
             .children(self.message.clone().map(|message| {
                 div()

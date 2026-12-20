@@ -8,8 +8,10 @@
 pub mod commands;
 pub mod cursor;
 pub mod flame;
+pub mod functions;
 pub mod inverted;
 pub mod layout;
+pub mod markers;
 pub mod paths;
 pub mod stack;
 pub mod state;

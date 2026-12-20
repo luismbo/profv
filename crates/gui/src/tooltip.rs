@@ -3,9 +3,10 @@
 use crate::graphs::Hovered;
 use crate::theme::{Category, Theme};
 use crate::tree::percent_text;
-use crate::viewer::Viewer;
+use crate::viewer::{Tab, Viewer};
 use gpui::{
-    AnyElement, Bounds, Div, Hsla, Window, anchored, deferred, div, point, prelude::*, px, size,
+    AnyElement, Bounds, Div, Hsla, Pixels, Point, Window, anchored, deferred, div, point,
+    prelude::*, px, size,
 };
 use model::text::{brief_length, unit_name, weight_text};
 use model::{NodeId, Unit};
@@ -48,22 +49,40 @@ impl Viewer {
 
     /// The tooltip of what the mouse is on.
     pub fn render_tooltip(&mut self, theme: &Theme, window: &Window) -> Option<AnyElement> {
-        let mouse = self.graphs.mouse?;
-        if self.drag.is_some() || self.menu.is_some() || self.tab == crate::viewer::Tab::CallTree {
+        if self.drag.is_some() || self.menu.is_some() {
             return None;
         }
-        let Hovered { node, span } = self.hovered(mouse)?;
-        let func = self.state.view.func(node);
-        let total = self.state.tree.total[node as usize];
-        let amount = match &span {
-            Some(span) => brief_length(span.end - span.start),
-            None => percent_text(self.state.percent(total)),
+        if let Some((amount, name, details)) = self.marker_tooltip() {
+            let mouse = self.marker_views.mouse?;
+            let header = header(amount, None, name, theme);
+            return Some(frame(mouse, header, None, details, theme, window));
+        }
+        let (mouse, func, amount, meters) = match self.tab {
+            Tab::FunctionList => {
+                let sandwich = self.sandwich.as_ref()?;
+                let mouse = sandwich.mouse?;
+                let (callers, node) = sandwich.at(mouse)?;
+                let total = sandwich.total(callers, node);
+                let func = sandwich.func(callers, node);
+                (mouse, func, percent_text(self.state.percent(total)), None)
+            }
+            Tab::FlameGraph | Tab::StackChart => {
+                let mouse = self.graphs.mouse?;
+                let Hovered { node, span } = self.hovered(mouse)?;
+                let total = self.state.tree.total[node as usize];
+                let amount = match &span {
+                    Some(span) => brief_length(span.end - span.start),
+                    None => percent_text(self.state.percent(total)),
+                };
+                // The stack chart is about one call, and not about all of its node.
+                let meters = span.is_none().then(|| {
+                    let breakdown = self.breakdown(node).clone();
+                    self.render_meters(&breakdown, theme)
+                });
+                (mouse, self.state.view.func(node), amount, meters)
+            }
+            _ => return None,
         };
-        // The stack chart is about one call, and not about all of its node.
-        let meters = span.is_none().then(|| {
-            let breakdown = self.breakdown(node).clone();
-            self.render_meters(&breakdown, theme)
-        });
         let profile = &self.state.profile;
         let function = &profile.funcs[func as usize];
         let file = function.file.as_ref().map(|file| match function.line {
@@ -77,67 +96,9 @@ impl Viewer {
         let mut details = vec![("Kind".to_owned(), Category::of(function.kind).name().to_owned())];
         details.extend(file.map(|file| ("File".to_owned(), file)));
         details.extend(function.group.clone().map(|group| (group_label, group)));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .pb(px(7.0))
-            .border_b_1()
-            .border_color(theme.border)
-            .text_size(px(12.0))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(theme.dim_text)
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(amount),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(10.0))
-                    .border_1()
-                    .border_color(theme.arrow)
-                    .bg(theme.category(Category::of(function.kind), true)),
-            )
-            .child(div().min_w_0().truncate().child(function.name.clone()));
-        let labels = details.iter().map(|(label, _)| format!("{label}:"));
-        let labels: Vec<_> = labels.collect();
-        let details = div()
-            .flex()
-            .gap(px(5.0))
-            .pt(px(5.0))
-            .child(
-                div()
-                    .flex_none()
-                    .text_right()
-                    .text_color(theme.dim_text)
-                    .children(labels.into_iter().map(|label| div().child(label))),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .children(details.into_iter().map(|(_, text)| div().truncate().child(text))),
-            );
-        let content = div()
-            .max_w(px((window.viewport_size().width.as_f32() - 16.0).min(600.0)))
-            .p(px(8.0))
-            .border_1()
-            .border_color(theme.menu_border)
-            .bg(theme.menu)
-            .shadow_md()
-            .child(header)
-            .children(meters)
-            .child(details);
-        let around = Bounds::new(
-            mouse - point(px(OFFSET), px(OFFSET)),
-            size(px(OFFSET * 2.0), px(OFFSET * 2.0)),
-        );
-        let place = anchored()
-            .attach(around, gpui::Anchor::BottomRight)
-            .snap_to_window_with_margin(px(8.0))
-            .child(content);
-        Some(deferred(place).with_priority(1).into_any_element())
+        let swatch = theme.category(Category::of(function.kind), true);
+        let header = header(amount, Some(swatch), function.name.clone(), theme);
+        Some(frame(mouse, header, meters, details, theme, window))
     }
 
     fn render_meters(&self, breakdown: &Breakdown, theme: &Theme) -> Div {
@@ -195,4 +156,75 @@ impl Viewer {
             .child(column("Running", rows.iter().map(|row| text(weight(row.2))).collect()))
             .child(column("Self", rows.iter().map(|row| text(weight(row.3))).collect()))
     }
+}
+
+/// The first line of a tooltip: an amount, a color and a name.
+fn header(amount: String, swatch: Option<Hsla>, name: String, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .pb(px(7.0))
+        .border_b_1()
+        .border_color(theme.border)
+        .text_size(px(12.0))
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme.dim_text)
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(amount),
+        )
+        .children(swatch.map(|swatch| {
+            div().flex_none().size(px(10.0)).border_1().border_color(theme.arrow).bg(swatch)
+        }))
+        .child(div().min_w_0().truncate().child(name))
+}
+
+/// A tooltip next to `mouse`, with `details` below the rest.
+fn frame(
+    mouse: Point<Pixels>,
+    header: Div,
+    middle: Option<Div>,
+    details: Vec<(String, String)>,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
+    let labels = details.iter().map(|(label, _)| format!("{label}:"));
+    let labels: Vec<_> = labels.collect();
+    let details = div()
+        .flex()
+        .gap(px(5.0))
+        .pt(px(5.0))
+        .child(
+            div()
+                .flex_none()
+                .text_right()
+                .text_color(theme.dim_text)
+                .children(labels.into_iter().map(|label| div().child(label))),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .children(details.into_iter().map(|(_, text)| div().truncate().child(text))),
+        );
+    let content = div()
+        .max_w(px((window.viewport_size().width.as_f32() - 16.0).min(600.0)))
+        .p(px(8.0))
+        .border_1()
+        .border_color(theme.menu_border)
+        .bg(theme.menu)
+        .shadow_md()
+        .child(header)
+        .children(middle)
+        .child(details);
+    let around = Bounds::new(
+        mouse - point(px(OFFSET), px(OFFSET)),
+        size(px(OFFSET * 2.0), px(OFFSET * 2.0)),
+    );
+    let place = anchored()
+        .attach(around, gpui::Anchor::BottomRight)
+        .snap_to_window_with_margin(px(8.0))
+        .child(content);
+    deferred(place).with_priority(1).into_any_element()
 }

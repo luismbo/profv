@@ -1,13 +1,14 @@
 //! Drawing the views. Colors are those of the terminal, to suit any theme.
 
 use crate::app::{App, Ask, Panel};
-use crate::markers::{self, Lane};
 use crate::sandwich::Sandwich;
-use crate::tables::{Callers, Picker, Relation, Sort};
+use crate::tables::{Callers, Picker, Relation};
 use crate::timeline::ticks;
 use model::commands::{Command, Group, Place};
 use model::cursor::Cursor;
+use model::functions::Sort;
 use model::layout::activity;
+use model::markers::{self, Lane};
 use model::stats::neighbors;
 use model::text::{count_text, time_text, unit_name};
 use model::{FuncId, Kind, Marker, Profile};
@@ -420,7 +421,7 @@ impl App {
             // Set those next to each other apart.
             shaded = !gap && !shaded;
             column = columns.end;
-            let color = markers::color(marker.kind) - if shaded { 36 } else { 0 };
+            let color = marker_color(marker.kind) - if shaded { 36 } else { 0 };
             let text =
                 markers::text(marker, lane.title.is_empty() && self.place == Place::StackChart);
             let style = box_style(color, selected == Some(i));
@@ -817,4 +818,13 @@ fn picker_lines(picker: &Picker, height: usize) -> Vec<Line<'static>> {
         lines.push(Line::styled("   Nothing matches", DIM));
     }
     lines
+}
+
+/// The color of a marker's box, of the 256 that terminals have.
+fn marker_color(kind: model::MarkerKind) -> u8 {
+    match kind {
+        model::MarkerKind::Gc => 176,
+        model::MarkerKind::Trace => 111,
+        model::MarkerKind::User => 114,
+    }
 }

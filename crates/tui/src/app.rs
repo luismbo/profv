@@ -1,14 +1,15 @@
 //! What the keys do.
 
 use crate::keys::typed;
-use crate::markers::{self, Markers};
 use crate::sandwich::Sandwich;
 use crate::system::Request;
-use crate::tables::{Callers, Choose, FunctionList, Picker};
+use crate::tables::{Callers, Choose, Picker};
 use crate::timeline::Timeline;
 use model::commands::{self, Command, Group, MAIN_MENU, Place, TRANSFORM_MENU};
 use model::cursor::Cursor;
 use model::flame::{FlameGraph, Position};
+use model::functions::FunctionList;
+use model::markers::{self, Markers};
 use model::stack::StackChart;
 use model::state::{Selection, State};
 use model::text::count_text;

@@ -3,7 +3,6 @@
 mod app;
 mod draw;
 mod keys;
-mod markers;
 mod sandwich;
 mod system;
 mod tables;

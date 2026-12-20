@@ -13,7 +13,7 @@ use gpui::{
 use model::commands::Command;
 use model::flame::FlameGraph;
 use model::stack::StackChart;
-use model::{FuncId, NodeId};
+use model::{FuncId, NodeId, Profile};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -38,7 +38,7 @@ pub struct Graphs {
     stack_scrolled: f32,
     pub bounds: Bounds<Pixels>,
     /// Pixels of the screen in each of the window.
-    scale: f32,
+    pub scale: f32,
     pub mouse: Option<Point<Pixels>>,
     /// Whether to scroll to the selected box.
     pub reveal: bool,
@@ -48,7 +48,7 @@ pub struct Graphs {
 }
 
 /// A box to draw, or several that are a pixel wide and look like one.
-struct Drawn {
+pub struct Drawn {
     bounds: Bounds<Pixels>,
     depth: usize,
     /// Pixels of the screen from the left side.
@@ -162,7 +162,7 @@ impl Graphs {
 }
 
 /// Shorten `text` to `width`, if some of it fits.
-fn fitted(text: &str, width: f32, font: &gpui::Font, window: &Window) -> Option<SharedString> {
+pub fn fitted(text: &str, width: f32, font: &gpui::Font, window: &Window) -> Option<SharedString> {
     if width < LEAST_TEXT {
         return None;
     }
@@ -173,6 +173,94 @@ fn fitted(text: &str, width: f32, font: &gpui::Font, window: &Window) -> Option<
     let end = gpui::TruncateFrom::End;
     let (text, _) = wrapper.truncate_line(text, px(width), "…", &[], end);
     (text.as_ref() != "…").then_some(text)
+}
+
+/// Boxes to draw, with those that look like one put together.
+pub struct Boxes {
+    pub drawn: Vec<Drawn>,
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    /// The depth and column of the mouse.
+    mouse: Option<(usize, usize)>,
+    selected: Option<NodeId>,
+}
+
+impl Boxes {
+    pub fn new(
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        mouse: Option<(usize, usize)>,
+        selected: Option<NodeId>,
+    ) -> Self {
+        Boxes { drawn: Vec::new(), bounds, scale, mouse, selected }
+    }
+
+    /// Add the box of `node` at `depth`, whose row has its top at `top`, in
+    /// `columns`, pixels of the screen from the left side.
+    pub fn add(
+        &mut self,
+        profile: &Profile,
+        depth: usize,
+        top: Pixels,
+        columns: Range<usize>,
+        node: NodeId,
+        func: FuncId,
+    ) {
+        let scale = self.scale;
+        let category = Category::of(profile.funcs[func as usize].kind);
+        let hovered =
+            self.mouse.is_some_and(|(row, column)| row == depth && columns.contains(&column));
+        let highlighted = hovered || Some(node) == self.selected;
+        // There is no space between boxes of a pixel, so those that look the
+        // same are one to draw. There can be very many.
+        if columns.len() == 1
+            && !highlighted
+            && let Some(last) = self.drawn.last_mut()
+            && (last.depth, last.columns.end) == (depth, columns.start)
+            && (last.category, last.highlighted) == (category, false)
+            && last.bounds.size.width == px(last.columns.len() as f32 / scale)
+        {
+            last.columns.end = columns.end;
+            last.bounds.size.width = px(last.columns.len() as f32 / scale);
+            return;
+        }
+        let least = if columns.len() > 1 { columns.len() - 1 } else { 1 };
+        // Rows start at pixels of the screen too.
+        let top = px((top.as_f32() * scale).round() / scale);
+        let left = self.bounds.left() + px(columns.start as f32 / scale);
+        let size = (px(least as f32 / scale), ROW - px(1.0 / scale));
+        let bounds = area(left, top, size.0, size.1);
+        self.drawn.push(Drawn { bounds, depth, columns, func, category, highlighted });
+    }
+}
+
+/// Draw the boxes in `drawn`, inside `bounds`, and return the names to write
+/// on them, which need all of the app.
+pub fn paint_boxes(
+    drawn: Vec<Drawn>,
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    profile: &Profile,
+    theme: &Theme,
+    window: &mut Window,
+) -> Vec<Text> {
+    let font = window.text_style().font();
+    let mut texts = Vec::new();
+    for Drawn { bounds: area, columns, func, category, highlighted, .. } in drawn {
+        let (color, text_color) = theme.box_colors(category, highlighted);
+        window.paint_quad(fill(area, color));
+        if area.size.width == px(columns.len() as f32 / scale) {
+            continue;
+        }
+        // Names stay in sight when their box starts before the left side.
+        let left = area.left().max(bounds.left()) + px(3.0);
+        let width = (area.right() - left).as_f32();
+        let name = &profile.funcs[func as usize].name;
+        if let Some(text) = fitted(name, width, &font, window) {
+            texts.push(Text { text, origin: point(left, area.top()), color: text_color });
+        }
+    }
+    texts
 }
 
 impl Viewer {
@@ -363,35 +451,11 @@ impl Viewer {
             let column = ((mouse.x - bounds.left()).as_f32() * scale) as usize;
             Some((self.graphs.depth_at(tab, mouse.y)?, column))
         });
+        let mut boxes = Boxes::new(bounds, scale, mouse, selected);
         let (profile, view) = (&self.state.profile, &self.state.view);
-        let mut drawn: Vec<Drawn> = Vec::new();
         let mut draw = |graphs: &Graphs, depth: usize, columns: Range<usize>, node: NodeId| {
             let func = view.func(node);
-            let category = Category::of(profile.funcs[func as usize].kind);
-            let hovered =
-                mouse.is_some_and(|(row, column)| row == depth && columns.contains(&column));
-            let highlighted = hovered || Some(node) == selected;
-            // There is no space between boxes of a pixel, so those that look
-            // the same are one to draw. There can be very many.
-            if columns.len() == 1
-                && !highlighted
-                && let Some(last) = drawn.last_mut()
-                && (last.depth, last.columns.end) == (depth, columns.start)
-                && (last.category, last.highlighted) == (category, false)
-                && last.bounds.size.width == px(last.columns.len() as f32 / scale)
-            {
-                last.columns.end = columns.end;
-                last.bounds.size.width = px(last.columns.len() as f32 / scale);
-                return;
-            }
-            let least = if columns.len() > 1 { columns.len() - 1 } else { 1 };
-            let top = graphs.top(tab, depth);
-            // Rows start at pixels of the screen too.
-            let top = px((top.as_f32() * scale).round() / scale);
-            let left = bounds.left() + px(columns.start as f32 / scale);
-            let size = (px(least as f32 / scale), ROW - px(1.0 / scale));
-            let bounds = area(left, top, size.0, size.1);
-            drawn.push(Drawn { bounds, depth, columns, func, category, highlighted });
+            boxes.add(profile, depth, graphs.top(tab, depth), columns, node, func);
         };
         if tab == Tab::FlameGraph {
             for depth in depths {
@@ -399,7 +463,7 @@ impl Viewer {
                     draw(&self.graphs, depth, cell.start * 2..cell.end * 2, cell.node);
                 }
             }
-            return drawn;
+            return boxes.drawn;
         }
         let range = self.graphs.range(&self.shown_time());
         let width = self.graphs.width();
@@ -427,27 +491,7 @@ impl Viewer {
                 }
             }
         }
-        drawn
-    }
-
-    fn paint_graph(&self, drawn: Vec<Drawn>, theme: &Theme, window: &mut Window) -> Vec<Text> {
-        let font = window.text_style().font();
-        let mut texts = Vec::new();
-        for Drawn { bounds, columns, func, category, highlighted, .. } in drawn {
-            let (color, text_color) = theme.box_colors(category, highlighted);
-            window.paint_quad(fill(bounds, color));
-            if bounds.size.width == px(columns.len() as f32 / self.graphs.scale) {
-                continue;
-            }
-            // Names stay in sight when their box starts before the left side.
-            let left = bounds.left().max(self.graphs.bounds.left()) + px(3.0);
-            let width = (bounds.right() - left).as_f32();
-            let name = &self.state.profile.funcs[func as usize].name;
-            if let Some(text) = fitted(name, width, &font, window) {
-                texts.push(Text { text, origin: point(left, bounds.top()), color: text_color });
-            }
-        }
-        texts
+        boxes.drawn
     }
 
     pub fn render_graph(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -505,7 +549,9 @@ impl Viewer {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             let viewer = painter.read(cx);
                             let plot = viewer.graphs.plot();
-                            let texts = viewer.paint_graph(drawn, &theme, window);
+                            let profile = &viewer.state.profile;
+                            let scale = viewer.graphs.scale;
+                            let texts = paint_boxes(drawn, bounds, scale, profile, &theme, window);
                             for text in texts {
                                 text.paint(window, cx);
                             }
@@ -567,8 +613,12 @@ impl Viewer {
     pub fn pan_graph(&mut self, by: Point<Pixels>) {
         let upwards = self.graphs.upwards(self.tab);
         let dy = by.y.as_f32();
-        self.graphs.scroll(self.tab, if upwards { dy } else { -dy });
-        if self.tab == Tab::StackChart
+        if self.tab == Tab::MarkerChart {
+            self.pan_markers(by);
+        } else {
+            self.graphs.scroll(self.tab, if upwards { dy } else { -dy });
+        }
+        if matches!(self.tab, Tab::StackChart | Tab::MarkerChart)
             && let Some(selection) = &self.timeline.selection
         {
             let width = self.graphs.plot().size.width.as_f32() as f64;
@@ -599,14 +649,14 @@ impl Viewer {
 }
 
 /// Text to draw over boxes.
-struct Text {
+pub struct Text {
     text: SharedString,
     origin: Point<Pixels>,
     color: Hsla,
 }
 
 impl Text {
-    fn paint(&self, window: &mut Window, cx: &mut App) {
+    pub fn paint(&self, window: &mut Window, cx: &mut App) {
         let run = TextRun {
             len: self.text.len(),
             font: window.text_style().font(),
