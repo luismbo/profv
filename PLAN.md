@@ -1,0 +1,120 @@
+# Plan
+
+A standalone program to explore statistical profiles, based on what we learned
+from [eprof](https://github.com/luismbo/eprof). It has three interfaces over
+one core:
+
+- a CLI, for text reports and for queries by scripts and agents;
+- a TUI, similar to eprof, with transient-like menus;
+- a native GUI, modeled on the Firefox Profiler.
+
+It shows profiles that other programs record. It does not record them.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Language | Rust |
+| TUI | ratatui, with our own transient-like menus |
+| GUI | GPUI, native. No browser, web view or bundled Firefox Profiler |
+| Binaries | The GUI is separate, so the CLI and TUI don't load graphics libraries |
+
+### Open
+
+- **Name.** `xprof` is OpenXLA's profiler, which installs a command of that
+  name. `vprof` is a Python profiler. `viprof`, `profscope`, `callscope`,
+  `proflens` and `profview` were unused on crates.io, npm and PyPI on
+  2026-12-20. Until we choose, crates have generic names (`model`, `gui`).
+- **License.** GPL-3.0-or-later for now, as eprof. Code translated from the
+  Firefox Profiler stays under MPL-2.0, which is compatible.
+
+## Design
+
+### Core (the `model` crate)
+
+- Tables of functions, frames, stacks and samples, as in the Firefox
+  Profiler's format. Frames keep lines and addresses, and samples can have
+  several weights, such as cycles and page faults.
+- Transforms are applied once per unique stack, not once per sample.
+- The state of a view (thread, time range, filter, transforms, selection) is
+  the same in every interface.
+- Layouts of flame graphs, stack charts and timelines are computed here, for
+  both the TUI and the GUI. Boxes too small to see are merged here too.
+- One table of commands gives the keys, menus and help of both.
+
+### CLI
+
+Every command is stateless and takes the same filters. `PROG` stands for the
+name.
+
+    PROG report FILE                       # flat, as perf or sb-sprof
+    PROG tree FILE --inverted --thread main --range 1.2s,3s
+    PROG callers FILE malloc --drop gc --json
+    PROG markers FILE --min-duration 10ms
+    PROG diff OLD NEW
+
+- JSON output has a version.
+- Functions are named, not numbered. Ambiguous names are errors that list the
+  candidates.
+- Truncated output says so, and how to get the rest.
+- For free-form queries, export to SQLite instead of inventing a language.
+
+### TUI
+
+eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
+`x` for transforms.
+
+### GUI
+
+- First: timeline with thread tracks and range selection, call tree, flame
+  graph, stack chart, marker chart and table, function list with callers and
+  callees, sidebar, tooltips, transform menus and breadcrumbs.
+- Later: source and assembly views, counter tracks.
+- Left out: network chart, JS tracer, screenshots, uploading.
+
+GPUI is before 1.0 and its releases can break its API, so its version is
+pinned, and code that uses it stays in the `gui` crate.
+
+## Steps
+
+1. **GUI prototype.** A timeline, call tree and flame graph of a large
+   synthetic profile, to check GPUI on an Intel HD 520:
+   - the window is visible in under 300 ms, not counting loading;
+   - zooming and panning at 60 fps with 100,000 boxes in the visible range;
+   - close to no CPU use when idle;
+   - text that is good to read.
+   Results on 2026-12-20, for 4 threads of 200,000 samples, in a virtual KWin
+   at 60 Hz on the HD 520, as the laptop's screen was off:
+
+   | Target | Result |
+   |---|---|
+   | 60 fps | Met by the median frame: 16.7 to 16.9 ms, with 320,000 boxes in the stack chart's range. The flame graph's 95th percentile is 30 ms |
+   | Window in 300 ms | Missed: 340 to 620 ms for a nearly empty window, and 410 to 700 ms for the prototype |
+   | Idle CPU | Met: 0.1% or less |
+   | Text | Looks good in screenshots, to be judged on a real screen |
+
+   About 1% of frames took 200 ms, but so did those of a GTK program there, so
+   this seems to be the virtual KWin. Still to do, on a real screen: repeat
+   this, and try the mouse and keyboard.
+
+   What we learned:
+   - sort callees only when they are shown, and leave out of flame graphs what
+     is under half a pixel: counting samples went from 41 to 5 ms or less;
+   - join runs of narrow boxes: painting went from 22 to 3 ms. But zoomed out,
+     most of a stack chart is then grey, so runs need a better color, such as
+     that of the category with the most time.
+2. **Core and CLI.** Read files of the Firefox Profiler and samply, `.eprof`,
+   `perf script` and folded stacks. Port eprof's tests, and compare results
+   with the Firefox Profiler's `profiler-cli`.
+3. **TUI.** Call tree, function list and menus, then flame graph, timeline,
+   stack chart and markers.
+4. **GUI.** The views above, over the core that the TUI proved.
+5. **More.** Chrome, speedscope, pprof and `perf.data` files; diffs, SQLite,
+   source and assembly; opening a profile in the Firefox Profiler's web page.
+
+## Risks
+
+- Old versions of the Firefox Profiler's format: its web page upgrades them,
+  but we must read them ourselves.
+- Symbols for `perf.data`, which is why `perf script` comes first.
+- The GUI is the largest part of the project.
