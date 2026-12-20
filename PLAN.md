@@ -153,8 +153,12 @@ pinned, and code that uses it stays in the `gui` crate.
    flame graphs of the callers and callees of the function selected. The
    marker chart puts markers by kind, then by name, with tooltips; the marker
    table sorts by start, duration or name; both have their own filter, and
-   zoom into or select a marker's time. Still to do: sidebar, tooltips of the
-   timeline, hiding tracks, and markers above the stack chart.
+   zoom into or select a marker's time. A sidebar, open at first for the call
+   tree, has the details of the call node or function selected, by category.
+   The timeline has tooltips with the stack of each sample, and tracks can be
+   hidden, from its menu of tracks or that of each one. Still to do: markers
+   above the stack chart, the sidebar of markers, resizing the sidebar, and
+   trying it all on a real screen.
    `gui-bench FILE` replaces the prototype: it uses the window and times it. In
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph

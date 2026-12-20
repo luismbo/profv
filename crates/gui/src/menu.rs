@@ -1,4 +1,4 @@
-//! The menu of a call node.
+//! The menus: of a call node, and of tracks.
 
 use crate::theme::Theme;
 use crate::viewer::{Tab, Viewer};
@@ -7,6 +7,16 @@ use model::commands::{Command, MAIN_MENU, TRANSFORM_MENU};
 
 pub struct Menu {
     pub position: Point<Pixels>,
+    pub kind: MenuKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MenuKind {
+    CallNode,
+    /// Which tracks to show.
+    Tracks,
+    /// What to do with a track, an index into those of the timeline.
+    Track(usize),
 }
 
 /// What the Firefox Profiler calls each transform.
@@ -37,16 +47,52 @@ fn key_of(command: Command) -> &'static str {
 enum Action {
     Run(Command),
     CopyStack,
+    /// Show or hide a track.
+    ToggleTrack(usize),
+    OnlyTrack(usize),
+    ShowAllTracks,
 }
 
 impl Viewer {
     pub fn open_menu(&mut self, position: Point<Pixels>) {
-        self.menu = Some(Menu { position });
+        self.menu = Some(Menu { position, kind: MenuKind::CallNode });
+    }
+
+    pub fn open_menu_of(&mut self, position: Point<Pixels>, kind: MenuKind) {
+        self.menu = Some(Menu { position, kind });
+    }
+
+    /// The items of a menu of tracks.
+    fn track_items(&self, kind: MenuKind) -> Vec<Vec<(Action, String)>> {
+        let tracks = &self.timeline.tracks;
+        let all = (Action::ShowAllTracks, "Show all tracks".to_owned());
+        match kind {
+            MenuKind::Track(i) => {
+                let name = tracks[i].title();
+                vec![
+                    vec![
+                        (Action::OnlyTrack(i), format!("Only show “{name}”")),
+                        (Action::ToggleTrack(i), format!("Hide “{name}”")),
+                    ],
+                    vec![all],
+                ]
+            }
+            _ => {
+                let items = tracks.iter().enumerate().map(|(i, track)| {
+                    let mark = if track.hidden { "    " } else { "✓  " };
+                    (Action::ToggleTrack(i), format!("{mark}{}", track.title()))
+                });
+                vec![items.collect(), vec![all]]
+            }
+        }
     }
 
     /// The parts of the menu, each with its items. Transforms that would do
     /// nothing are left out.
-    fn menu_items(&self) -> Vec<Vec<(Action, String)>> {
+    fn menu_items(&self, kind: MenuKind) -> Vec<Vec<(Action, String)>> {
+        if kind != MenuKind::CallNode {
+            return self.track_items(kind);
+        }
         let Some((selected, ..)) = self.target() else { return Vec::new() };
         let func = &self.state.profile.funcs[selected as usize];
         let nodes = &self.state.view.nodes;
@@ -113,7 +159,7 @@ impl Viewer {
                 this.menu = None;
                 cx.notify();
             }));
-        for (part, items) in self.menu_items().into_iter().enumerate() {
+        for (part, items) in self.menu_items(menu.kind).into_iter().enumerate() {
             if part > 0 {
                 list = list.child(div().my(px(6.0)).h(px(1.0)).bg(theme.border));
             }
@@ -121,7 +167,7 @@ impl Viewer {
             for (i, (action, text)) in items.into_iter().enumerate() {
                 let key = match action {
                     Action::Run(command) => key_of(command),
-                    Action::CopyStack => "",
+                    _ => "",
                 };
                 let item = div()
                     .id(("menu-item", part * 100 + i))
@@ -139,6 +185,12 @@ impl Viewer {
                         match action {
                             Action::Run(command) => this.run(command, window, cx),
                             Action::CopyStack => this.copy_stack(cx),
+                            Action::ToggleTrack(i) => {
+                                let hidden = this.timeline.tracks[i].hidden;
+                                this.hide_track(i, !hidden);
+                            }
+                            Action::OnlyTrack(i) => this.only_track(i),
+                            Action::ShowAllTracks => this.show_all_tracks(),
                         }
                         cx.notify();
                     }));

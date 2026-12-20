@@ -2,6 +2,7 @@
 
 use crate::graphs::Hovered;
 use crate::theme::{Category, Theme};
+use crate::timeline::Spot;
 use crate::tree::percent_text;
 use crate::viewer::{Tab, Viewer};
 use gpui::{
@@ -9,7 +10,7 @@ use gpui::{
     prelude::*, px, size,
 };
 use model::text::{brief_length, unit_name, weight_text};
-use model::{NodeId, Unit};
+use model::{FuncId, NodeId, Unit};
 
 /// How far from the mouse it is.
 const OFFSET: f32 = 11.0;
@@ -51,6 +52,9 @@ impl Viewer {
     pub fn render_tooltip(&mut self, theme: &Theme, window: &Window) -> Option<AnyElement> {
         if self.drag.is_some() || self.menu.is_some() {
             return None;
+        }
+        if let Some(tooltip) = self.sample_tooltip(theme, window) {
+            return Some(tooltip);
         }
         if let Some((amount, name, details)) = self.marker_tooltip() {
             let mouse = self.marker_views.mouse?;
@@ -99,6 +103,61 @@ impl Viewer {
         let swatch = theme.category(Category::of(function.kind), true);
         let header = header(amount, Some(swatch), function.name.clone(), theme);
         Some(frame(mouse, header, meters, details, theme, window))
+    }
+
+    /// The thread and sample that the mouse is on in the timeline.
+    pub fn hovered_sample(&self) -> Option<(usize, usize)> {
+        let mouse = self.timeline.mouse.filter(|_| self.drag.is_none())?;
+        let full = &self.state.profile.range;
+        let Spot::Graph(track) = self.timeline.spot(full, mouse) else { return None };
+        if !self.timeline.in_graph(track, mouse.y) {
+            return None;
+        }
+        let thread = self.timeline.tracks[track].thread;
+        let samples = &self.state.profile.threads[thread];
+        let i = samples.sample_at(self.timeline.time_at(full, mouse.x))?;
+        samples.stacks[i].is_some().then_some((thread, i))
+    }
+
+    /// The tooltip of the sample under the mouse in the timeline: when it was,
+    /// and its stack.
+    fn sample_tooltip(&self, theme: &Theme, window: &Window) -> Option<AnyElement> {
+        let mouse = self.timeline.mouse?;
+        let (thread, i) = self.hovered_sample()?;
+        let profile = &self.state.profile;
+        let full = &profile.range;
+        let thread = &profile.threads[thread];
+        let node = self.state.view.node(thread.stacks[i])?;
+        let funcs = self.state.view.nodes.items(node);
+        let leaf = &profile.funcs[*funcs.last()? as usize];
+        let category = |func: FuncId| Category::of(profile.funcs[func as usize].kind);
+        let swatch = theme.category(category(*funcs.last()?), true);
+        let amount = brief_length(thread.times[i] - full.start);
+        let header = header(amount, Some(swatch), leaf.name.clone(), theme);
+        const MOST: usize = 30;
+        let lines = funcs.iter().rev().take(MOST).map(|&func| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(div().flex_none().size(px(8.0)).bg(theme.category(category(func), true)))
+                .child(div().min_w_0().truncate().child(self.state.label(func).to_owned()))
+        });
+        let more = funcs.len().saturating_sub(MOST);
+        let stack = div()
+            .py(px(5.0))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_color(theme.dim_text).child("Stack:"))
+            .children(lines)
+            .when(more > 0, |this| {
+                this.child(div().text_color(theme.dim_text).child(format!("and {more} more")))
+            });
+        let details = vec![
+            ("Thread".to_owned(), thread.name.clone()),
+            ("Kind".to_owned(), category(*funcs.last()?).name().to_owned()),
+        ];
+        Some(frame(mouse, header, Some(stack), details, theme, window))
     }
 
     fn render_meters(&self, breakdown: &Breakdown, theme: &Theme) -> Div {

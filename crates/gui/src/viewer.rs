@@ -4,7 +4,7 @@ use crate::functions::Sandwich;
 use crate::graphs::Graphs;
 use crate::input::{InputEvent, TextInput};
 use crate::markers::MarkerViews;
-use crate::menu::{self, Menu};
+use crate::menu::{self, Menu, MenuKind};
 use crate::paint::{SCROLL_BAR, scroll_thumb, scrolled_at};
 use crate::theme::{FONT_SIZE, ROW, Theme, font_name};
 use crate::timeline::{Highlight, RULER, Spot, Timeline};
@@ -37,7 +37,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, Command, &str); 6] = [
+    pub const ALL: [(Tab, Command, &str); 6] = [
         (Tab::CallTree, Command::CallTree, "Call Tree"),
         (Tab::FunctionList, Command::FunctionList, "Function List"),
         (Tab::FlameGraph, Command::FlameGraph, "Flame Graph"),
@@ -124,6 +124,8 @@ pub struct Viewer {
     pub marker_views: MarkerViews,
     pub marker_filter: Entity<TextInput>,
     pub marker_list: UniformListScrollHandle,
+    /// Whether each tab shows its sidebar.
+    pub sidebar_open: [bool; Tab::ALL.len()],
     pub timeline: Timeline,
     pub filter: Entity<TextInput>,
     pub focus: FocusHandle,
@@ -206,6 +208,7 @@ impl Viewer {
             marker_views: MarkerViews::default(),
             marker_filter,
             marker_list: UniformListScrollHandle::new(),
+            sidebar_open: Tab::ALL.map(|(tab, ..)| tab == Tab::CallTree),
             timeline,
             filter,
             focus,
@@ -581,9 +584,55 @@ impl Viewer {
                 self.click_track(track, e.modifiers.control || e.modifiers.platform);
                 None
             }
+            Spot::TracksButton => {
+                if self.timeline.tracks.len() > 1 {
+                    let below = gpui::point(e.position.x, self.timeline.bounds.top() + px(RULER));
+                    self.open_menu_of(below, MenuKind::Tracks);
+                }
+                None
+            }
             Spot::Nothing => None,
         };
         cx.notify();
+    }
+
+    /// Hide `track`, or show it again. One is always shown.
+    pub fn hide_track(&mut self, track: usize, hidden: bool) {
+        let shown = self.timeline.tracks.iter().filter(|track| !track.hidden).count();
+        if hidden && shown == 1 {
+            self.message = Some("This is the only track shown".into());
+            return;
+        }
+        self.timeline.tracks[track].hidden = hidden;
+        self.after_hiding();
+    }
+
+    pub fn only_track(&mut self, only: usize) {
+        for (i, track) in self.timeline.tracks.iter_mut().enumerate() {
+            track.hidden = i != only;
+        }
+        self.after_hiding();
+    }
+
+    pub fn show_all_tracks(&mut self) {
+        for track in &mut self.timeline.tracks {
+            track.hidden = false;
+        }
+    }
+
+    /// Show only threads of tracks that are shown, or the first of those.
+    fn after_hiding(&mut self) {
+        self.refresh();
+        let tracks = &self.timeline.tracks;
+        let shown = |&thread: &usize| tracks.iter().any(|t| t.thread == thread && !t.hidden);
+        let mut threads: Vec<usize> =
+            self.state.selection().threads.iter().copied().filter(shown).collect();
+        if threads.is_empty() {
+            threads.extend(tracks.iter().find(|track| !track.hidden).map(|track| track.thread));
+        }
+        if threads != self.state.selection().threads {
+            self.show_threads(threads);
+        }
     }
 
     /// Show the thread of `track`, or add or remove it if `several`.
@@ -806,6 +855,17 @@ impl Viewer {
             .w_full()
             .cursor(cursor)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_timeline_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    let full = &this.state.profile.range;
+                    if let Spot::Label(track) = this.timeline.spot(full, e.position) {
+                        this.open_menu_of(e.position, MenuKind::Track(track));
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
                 if this.drag.is_none() {
                     this.timeline.mouse = Some(e.position);
@@ -982,6 +1042,44 @@ impl Viewer {
             .bg(theme.lowered)
             .children(tabs)
             .child(div().flex_1().h_full().border_b_1().border_color(theme.border))
+            .when(crate::sidebar::has_sidebar(self.tab), |this| {
+                let open = self.sidebar_open[self.tab as usize];
+                this.child(
+                    div()
+                        .id("sidebar-button")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(28.0))
+                        .h_full()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .hover(|this| this.bg(theme.hover))
+                        .child(
+                            // A panel at the right of a window.
+                            div()
+                                .w(px(14.0))
+                                .h(px(12.0))
+                                .border_1()
+                                .border_color(theme.arrow)
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .w(px(4.0))
+                                        .h_full()
+                                        .border_l_1()
+                                        .border_color(theme.arrow)
+                                        .when(open, |this| this.bg(theme.arrow)),
+                                ),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let open = &mut this.sidebar_open[this.tab as usize];
+                            *open = !*open;
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 
@@ -1098,19 +1196,39 @@ impl Render for Viewer {
                 )
             })
             .child(self.render_tabs(&theme, cx))
-            .child(self.render_settings(&theme, cx))
-            .when(!self.tab.of_markers(), |this| {
-                this.child(
-                    bar(24.0, &theme).bg(theme.raised).child(self.render_transforms(&theme, cx)),
-                )
-            })
-            .child(match self.tab {
-                Tab::CallTree => self.render_tree(theme, window, cx).into_any_element(),
-                Tab::FunctionList => self.render_functions(theme, window, cx),
-                Tab::FlameGraph | Tab::StackChart => self.render_graph(theme, cx),
-                Tab::MarkerChart => self.render_marker_chart(theme, cx),
-                Tab::MarkerTable => self.render_marker_table(theme, window, cx),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_settings(&theme, cx))
+                            .when(!self.tab.of_markers(), |this| {
+                                this.child(
+                                    bar(24.0, &theme)
+                                        .bg(theme.raised)
+                                        .child(self.render_transforms(&theme, cx)),
+                                )
+                            })
+                            .child(match self.tab {
+                                Tab::CallTree => {
+                                    self.render_tree(theme, window, cx).into_any_element()
+                                }
+                                Tab::FunctionList => self.render_functions(theme, window, cx),
+                                Tab::FlameGraph | Tab::StackChart => self.render_graph(theme, cx),
+                                Tab::MarkerChart => self.render_marker_chart(theme, cx),
+                                Tab::MarkerTable => self.render_marker_table(theme, window, cx),
+                            }),
+                    )
+                    .children(self.render_sidebar(theme, cx)),
+            )
             .children(self.message.clone().map(|message| {
                 div()
                     .flex_none()

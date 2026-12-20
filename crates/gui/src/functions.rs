@@ -102,6 +102,20 @@ impl Sandwich {
         self.side(callers).merged.view.func(node)
     }
 
+    /// The weight of the samples where each callee, or the function, was
+    /// running itself, with its kind.
+    pub fn callee_kinds<'a>(
+        &'a self,
+        profile: &'a model::Profile,
+    ) -> impl Iterator<Item = (f64, model::Kind)> + 'a {
+        let merged = &self.callees.merged;
+        let nodes = 0..merged.tree.own.len() as NodeId;
+        nodes.map(move |node| {
+            let func = merged.view.func(node);
+            (merged.tree.own[node as usize], profile.funcs[func as usize].kind)
+        })
+    }
+
     /// The weight of the samples of `node`.
     pub fn total(&self, callers: bool, node: NodeId) -> f64 {
         self.side(callers).merged.tree.total[node as usize]

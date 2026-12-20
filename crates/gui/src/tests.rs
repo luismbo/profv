@@ -3,6 +3,7 @@
 //! With PICTURES set to a directory, `pictures` draws some there, of the
 //! profile that PROFILE names.
 
+use crate::menu::MenuKind;
 use crate::timeline::Spot;
 use crate::viewer::{Tab, Viewer};
 use gpui::{
@@ -688,6 +689,83 @@ fn the_marker_table() {
 }
 
 #[test]
+fn the_sidebar() {
+    let mut s = screen();
+    let details = |s: &mut Screen| {
+        let viewer = s.viewer.clone();
+        s.update(|_, cx| viewer.update(cx, |v, _| v.sidebar_details()))
+    };
+    assert!(s.read(|v| v.sidebar_open[Tab::CallTree as usize]));
+    let a = details(&mut s).unwrap();
+    assert_eq!((a.function, a.total, a.own, a.running.len()), (false, 8.0, 0.0, 1));
+    assert!(a.own_categories.is_empty());
+    s.keys("down");
+    let b = details(&mut s).unwrap();
+    assert_eq!((b.total, b.own), (4.0, 3.0));
+    // Each root of an inverted tree is where samples were running.
+    s.keys("i");
+    let root = details(&mut s).unwrap();
+    assert_eq!((root.total, root.own), (root.running[0].1, root.own_categories[0].1));
+    s.keys("3");
+    let function = details(&mut s).unwrap();
+    assert_eq!((function.function, function.total), (true, 8.0));
+    assert_eq!(function.running[0].1, 8.0);
+    assert!(!s.read(|v| v.sidebar_open[Tab::FunctionList as usize]));
+    s.keys("5");
+    assert_eq!(details(&mut s), None);
+}
+
+#[test]
+fn hiding_tracks() {
+    let mut s = screen();
+    let bounds = s.read(|v| v.timeline.bounds);
+    s.click(point(bounds.left() + px(20.0), bounds.top() + px(8.0)));
+    assert_eq!(s.read(|v| v.menu.as_ref().map(|m| m.kind)), Some(MenuKind::Tracks));
+    s.keys("escape");
+    let label = point(bounds.left() + px(40.0), s.in_track(0, 0.5).y);
+    s.press(label, MouseButton::Right, Modifiers::default());
+    assert_eq!(s.read(|v| v.menu.as_ref().map(|m| m.kind)), Some(MenuKind::Track(0)));
+    let viewer = s.viewer.clone();
+    let run = |s: &mut Screen, f: &dyn Fn(&mut Viewer)| {
+        s.update(|_, cx| {
+            viewer.update(cx, |v, cx| {
+                f(v);
+                cx.notify();
+            })
+        })
+    };
+    run(&mut s, &|v| v.hide_track(0, true));
+    // The thread shown was hidden: another is shown.
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [1]);
+    assert!(s.in_track(1, 0.5).y - bounds.top() < px(40.0));
+    run(&mut s, &|v| v.only_track(2));
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [2]);
+    run(&mut s, &|v| v.hide_track(2, true));
+    assert_eq!(s.message(), "This is the only track shown");
+    run(&mut s, &|v| v.show_all_tracks());
+    assert!(s.read(|v| v.timeline.tracks.iter().all(|t| !t.hidden)));
+}
+
+#[test]
+fn tooltips_of_samples() {
+    let mut s = screen();
+    let x = s.in_track(0, 0.25).x;
+    let bounds = s.read(|v| v.timeline.bounds);
+    let y = (0..bounds.size.height.as_f32() as i32).map(|y| bounds.top() + px(y as f32));
+    let ys: Vec<_> = y.collect();
+    let in_graph = ys.iter().find(|&&y| s.read(|v| v.timeline.in_graph(0, y))).copied().unwrap();
+    s.go(point(x, in_graph), false);
+    // That of "ab" at 30 ms, which started at 20.
+    assert_eq!(s.read(|v| v.hovered_sample()), Some((0, 2)));
+    // Not above the graph, where markers are.
+    s.go(point(x, in_graph - px(5.0)), false);
+    assert_eq!(s.read(|v| v.hovered_sample()), None);
+    // Nor where nothing ran.
+    s.go(point(s.in_track(0, 0.65).x, in_graph), false);
+    assert_eq!(s.read(|v| v.hovered_sample()), None);
+}
+
+#[test]
 fn pictures() {
     let (Some(directory), Some(file)) = (std::env::var_os("PICTURES"), std::env::var_os("PROFILE"))
     else {
@@ -721,4 +799,14 @@ fn pictures() {
     s.picture(&directory.join("markers.png"));
     s.keys("6 down");
     s.picture(&directory.join("table.png"));
+    s.keys("1");
+    let x = s.in_track(0, 0.3).x;
+    let bounds = s.read(|v| v.timeline.bounds);
+    let y = (0..bounds.size.height.as_f32() as i32).map(|y| bounds.top() + px(y as f32));
+    let ys: Vec<_> = y.collect();
+    let in_graph = ys.iter().find(|&&y| s.read(|v| v.timeline.in_graph(0, y))).copied().unwrap();
+    s.go(point(x, in_graph + px(10.0)), false);
+    s.picture(&directory.join("sample.png"));
+    s.click(point(bounds.left() + px(20.0), bounds.top() + px(8.0)));
+    s.picture(&directory.join("tracks.png"));
 }

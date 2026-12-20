@@ -35,11 +35,20 @@ pub struct Track {
     details: Option<String>,
     /// Those to show above the graph.
     markers: Vec<Range<f64>>,
+    pub hidden: bool,
 }
 
 impl Track {
     fn height(&self) -> f32 {
-        if self.markers.is_empty() { TRACK } else { TRACK + MARKERS }
+        match () {
+            _ if self.hidden => 0.0,
+            _ if self.markers.is_empty() => TRACK,
+            _ => TRACK + MARKERS,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
     }
 }
 
@@ -74,6 +83,7 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 title: thread.name.clone(),
                 details: details.map(|pid| format!("PID: {pid}")),
                 markers: Vec::new(),
+                hidden: false,
             });
         }
     }
@@ -231,6 +241,8 @@ pub enum Spot {
     /// An index into the tracks.
     Graph(usize),
     Label(usize),
+    /// What chooses which tracks to show.
+    TracksButton,
     ScrollBar,
     Nothing,
 }
@@ -310,10 +322,21 @@ impl Timeline {
         })
     }
 
+    /// Whether `y` is in the graph of how busy `track` was.
+    pub fn in_graph(&self, track: usize, y: Pixels) -> bool {
+        let above: f32 = self.tracks[..track].iter().map(Track::height).sum();
+        let top = self.tracks_area().top() - px(self.scrolled) + px(above);
+        let base = top + px(self.tracks[track].height() - SAMPLES - 1.0);
+        y >= base - px(GRAPH) && y < base + px(SAMPLES)
+    }
+
     pub fn spot(&self, full: &Range<f64>, at: Point<Pixels>) -> Spot {
         let (plot, tracks, range) = (self.plot(), self.tracks_area(), self.range(full));
         if !self.bounds.contains(&at) || self.tracks.is_empty() {
             return Spot::Nothing;
+        }
+        if at.x < plot.left() && at.y < tracks.top() {
+            return Spot::TracksButton;
         }
         if at.x >= self.bounds.right() - SCROLL_BAR && tracks.contains(&at) {
             return Spot::ScrollBar;
@@ -432,7 +455,7 @@ impl Timeline {
         let mut top = -self.scrolled;
         for (i, track) in self.tracks.iter().enumerate() {
             let bottom = top + track.height();
-            let seen = bottom > 0.0 && top < area.size.height.as_f32();
+            let seen = bottom > 0.0 && top < area.size.height.as_f32() && !track.hidden;
             top = bottom;
             if !seen {
                 continue;
@@ -466,7 +489,7 @@ impl Timeline {
             let mut top = tracks.top() - px(self.scrolled);
             for (track, graph) in self.tracks.iter().zip(&self.graphs) {
                 let height = px(track.height());
-                if top + height > tracks.top() && top < tracks.bottom() {
+                if !track.hidden && top + height > tracks.top() && top < tracks.bottom() {
                     let bounds = area(tracks.left(), top, tracks.size.width, height);
                     let selected = threads.contains(&track.thread);
                     self.paint_track(track, graph.as_deref(), selected, bounds, theme, window, cx);
@@ -484,7 +507,12 @@ impl Timeline {
         let (b, plot) = (self.bounds, self.plot());
         window.paint_quad(fill(area(b.left(), b.top(), b.size.width, px(RULER)), theme.raised));
         let count = self.tracks.len();
-        let text = if count == 1 { "1 track".into() } else { format!("{count} tracks") };
+        let shown = self.tracks.iter().filter(|track| !track.hidden).count();
+        let text = match count {
+            1 => "1 track".into(),
+            _ if shown < count => format!("{shown} / {count} tracks ▾"),
+            _ => format!("{count} tracks ▾"),
+        };
         Label::new(text, theme.text).paint(
             point(b.left() + px(8.0), b.top() + px(2.0)),
             &font,
