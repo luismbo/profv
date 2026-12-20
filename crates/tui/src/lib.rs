@@ -4,6 +4,8 @@ mod app;
 mod draw;
 mod flame;
 mod keys;
+mod markers;
+mod stack;
 mod tables;
 #[cfg(test)]
 mod tests;

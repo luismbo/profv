@@ -538,3 +538,167 @@ fn timeline_with_the_mouse() {
         }
     }
 }
+
+/// As `timed`, with markers.
+fn marked() -> App {
+    let mut p = timed().state.profile;
+    let marker = |name: &str, thread, start, end, details: Option<&str>| model::Marker {
+        kind: if name == "GC" { model::MarkerKind::Gc } else { model::MarkerKind::User },
+        thread,
+        name: name.into(),
+        start,
+        end,
+        details: details.map(str::to_owned),
+    };
+    p.markers = vec![
+        marker("load", Some(0), 1.0, Some(4.0), Some("x.txt")),
+        marker("load", Some(1), 2.0, Some(6.0), None),
+        marker("GC", None, 5.0, Some(6.0), None),
+        marker("load", Some(0), 8.0, None, None),
+        marker("tick", Some(0), 9.0, Some(9.0), None),
+    ];
+    p.records_markers = true;
+    let selection = Selection::all(&p);
+    App::new(State::new(p, selection, ViewOptions::default()))
+}
+
+fn wide(app: &mut App) -> Vec<String> {
+    screen_of(app, 108, 30)
+}
+
+#[test]
+fn stack_chart() {
+    let mut app = marked();
+    wide(&mut app);
+    press(&mut app, "4");
+    let lines = wide(&mut app);
+    assert_eq!(lines[0], " Stack chart of \"main\"");
+    assert_eq!(lines[5], " 10.0 ms at 0.0 ms  a");
+    // Markers of the thread and of all, and then stacks, in line with the timeline.
+    let blank = " ".repeat(8);
+    assert_eq!(lines[6], format!("{blank}{:10}{:40}{:30}{}", "", "load: x.txt", "GC", "load"));
+    assert_eq!(lines[8], format!("{blank}a"));
+    assert_eq!(lines[9], format!("{blank}{:20}{:30}{:30}b", "b", "c", "d"));
+    press(&mut app, "n <left>");
+    assert_eq!(wide(&mut app)[5], " 3.0 ms at 2.0 ms  c");
+    press(&mut app, "RET");
+    assert_eq!(wide(&mut app)[0], " Stack chart of \"main\", in part");
+    assert_eq!(app.state.selection().range, Some(2.0..5.0));
+    assert!(wide(&mut app).iter().any(|line| *line == format!("{blank}c")));
+    press(&mut app, "RET");
+    assert!(app.message.contains("all the time shown"));
+    press(&mut app, "u e");
+    assert_eq!(wide(&mut app)[6], format!("{blank}a"));
+    // The same call in the tree, and transforms.
+    press(&mut app, "1");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("c"));
+    press(&mut app, "4 M");
+    let lines = wide(&mut app);
+    assert!(lines[8].contains("b") && !lines[8].contains("c"), "{lines:?}");
+    press(&mut app, "DEL T w o r k RET");
+    assert_eq!(wide(&mut app)[0], " Stack chart of \"worker\"");
+    assert_eq!(wide(&mut app)[6], format!("{blank}{:50}w", ""));
+    // The timeline's cursor chooses the time.
+    let mut app = marked();
+    press(&mut app, "4 o");
+    wide(&mut app);
+    app.timeline.column = 60;
+    press(&mut app, "<right>");
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("d"));
+}
+
+#[test]
+fn marker_chart() {
+    let mut app = marked();
+    press(&mut app, "5");
+    let lines = wide(&mut app);
+    assert!(lines[0].starts_with(" Marker chart: 5 markers, all 2 threads"));
+    assert_eq!(lines[5], " 3.0 ms at 1.0 ms, main  load: x.txt");
+    assert_eq!(lines[6], format!("load    {:10}{:70}load", "", "x.txt"));
+    assert_eq!(lines[7], format!("        {:20}load", ""));
+    assert_eq!(lines[8], format!("GC      {:50}GC", ""));
+    assert!(lines[9].starts_with("tick"));
+    press(&mut app, "<right>");
+    assert_eq!(wide(&mut app)[5], " 2.0 ms+ at 8.0 ms, main  load");
+    press(&mut app, "n n");
+    assert_eq!(wide(&mut app)[5], " 1.0 ms at 5.0 ms, every thread  GC");
+    press(&mut app, "SPC");
+    wide(&mut app);
+    assert_eq!(app.state.selection().range, Some(5.0..6.0));
+    assert_eq!(app.state.tree.weight, 2.0);
+    press(&mut app, "u }");
+    wide(&mut app);
+    assert_eq!(app.state.selection().range, Some(6.0..10.0));
+    // It is out of sight, but comes back.
+    press(&mut app, "u");
+    assert_eq!(wide(&mut app)[5], " 1.0 ms at 5.0 ms, every thread  GC");
+    // An instant has no time to show.
+    press(&mut app, "n RET");
+    assert!(app.message.contains("no time"));
+    press(&mut app, "f");
+    assert!(app.message.contains("no function"));
+}
+
+#[test]
+fn marker_table() {
+    let mut app = marked();
+    press(&mut app, "6");
+    let lines = wide(&mut app);
+    assert_eq!(lines[5], "      ▾Start     Duration  Marker");
+    assert_eq!(lines[6], "      1.0 ms       3.0 ms  load: x.txt  [main]");
+    assert_eq!(lines[8], "      5.0 ms       1.0 ms  GC");
+    press(&mut app, "O <");
+    assert_eq!(wide(&mut app)[6], "      2.0 ms       4.0 ms  load  [worker]");
+    // From the start of one to the end of another.
+    press(&mut app, "O O < [");
+    wide(&mut app);
+    assert_eq!(app.state.selection().range, Some(1.0..10.0));
+    press(&mut app, "n n ]");
+    wide(&mut app);
+    assert_eq!(app.state.selection().range, Some(1.0..6.0));
+    press(&mut app, "u s T X T RET");
+    assert_eq!(app.message, "1 marker match");
+    assert_eq!(app.markers.rows.len(), 1);
+    press(&mut app, "s C-u n o n e RET");
+    assert!(wide(&mut app).iter().any(|line| line.contains("No markers")));
+    press(&mut app, "RET");
+    assert!(app.message.contains("no marker here"));
+    press(&mut app, "s C-u RET T m a i n RET");
+    assert_eq!(app.markers.rows.len(), 4);
+    let mut app = timed();
+    press(&mut app, "5");
+    assert!(app.message.contains("has no markers"));
+}
+
+#[test]
+fn charts_fit_small_screens_and_clicks_select() {
+    for view in ["4", "5", "6"] {
+        let mut app = marked();
+        press(&mut app, view);
+        for (width, height) in [(1, 1), (3, 12), (9, 8), (30, 12), (80, 9), (200, 50)] {
+            for keys in ["? ESC", "n <right>", "RET", "p <left> u", "> <", "o o", "0", "d DEL"] {
+                press(&mut app, keys);
+                screen_of(&mut app, width, height);
+            }
+        }
+    }
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let mut app = marked();
+    press(&mut app, "5");
+    wide(&mut app);
+    app.mouse(click(8 + 25, 7));
+    assert_eq!(app.markers.selected(), Some(1));
+    app.mouse(click(8 + 25, 7));
+    wide(&mut app);
+    assert_eq!(app.state.selection().range, Some(2.0..6.0));
+    let mut app = marked();
+    press(&mut app, "4 e");
+    wide(&mut app);
+    app.mouse(click(8 + 60, 7));
+    assert_eq!(app.selected().map(|f| app.state.label(f)), Some("d"));
+}

@@ -44,6 +44,8 @@ pub struct State {
     pub labels: Vec<String>,
     selection: Selection,
     options: ViewOptions,
+    /// Changes with `view`.
+    version: u64,
     pub view: View,
     pub tree: CallTree,
 }
@@ -53,7 +55,7 @@ impl State {
         let labels = profile.labels();
         let view = View::new(&profile, &options);
         let tree = CallTree::new(&profile, &view, &selection.threads, selection.range.as_ref());
-        State { profile, labels, selection, options, view, tree }
+        State { profile, labels, selection, options, version: 0, view, tree }
     }
 
     pub fn selection(&self) -> &Selection {
@@ -99,7 +101,13 @@ impl State {
         Some(Transform::CollapseGroup { group, func })
     }
 
+    /// A number that changes whenever `view` does.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     fn rewrite(&mut self) {
+        self.version += 1;
         self.view = View::new(&self.profile, &self.options);
         self.count();
     }

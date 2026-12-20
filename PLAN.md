@@ -129,7 +129,8 @@ pinned, and code that uses it stays in the `gui` crate.
    stack chart and markers.
 
    Done on 2026-12-20: `PROG tui FILE`, with the call tree, inverted or not,
-   flame graph, timeline with selection of time, function list, callers and callees, transforms, filter, search, threads and
+   flame graph, stack chart, timeline with selection of time, function list,
+   marker chart and table, callers and callees, transforms, filter, search, threads and
    menus. What it shows (`State`) and the table of commands are in the `model`
    crate, for the GUI to share.
 

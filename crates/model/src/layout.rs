@@ -37,6 +37,7 @@ impl Chart {
         let mut open: Vec<(NodeId, f64)> = Vec::new();
         let mut path = Vec::new();
         let mut previous = None;
+        let mut last_end = profile.range.start;
         let mut close = |open: &mut Vec<(NodeId, f64)>, depth: usize, end: f64| {
             while open.len() > depth {
                 let (node, start) = open.pop().unwrap();
@@ -49,10 +50,16 @@ impl Chart {
         };
         for i in 0..thread.times.len() {
             let node = view.node(thread.stacks[i]);
+            let Range { start, end } = thread.span(i, profile.range.start);
+            if start > last_end {
+                // Nobody knows what it did until now: it was waiting.
+                close(&mut open, 0, last_end);
+                previous = None;
+            }
+            last_end = end;
             if node == previous {
                 continue;
             }
-            let start = thread.span(i, profile.range.start).start;
             view.nodes.path(node, &mut path);
             let common = open.iter().zip(&path).take_while(|(o, p)| o.0 == **p).count();
             close(&mut open, common, start);

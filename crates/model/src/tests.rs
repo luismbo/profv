@@ -362,6 +362,10 @@ fn samples_do_not_stand_for_time_spent_waiting() {
     assert_eq!((t.sample_at(10.0), t.sample_at(18.5), t.sample_at(22.0)), (None, Some(4), None));
     let busy = activity(&p, t, &p.range, 7);
     assert_eq!(busy, [1.0, 0.5 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    let view = plain(&p);
+    let chart = Chart::stack_chart(&p, &view, &p.threads[0]);
+    let spans: Vec<_> = chart.rows[0].iter().map(|s| (s.start, s.end)).collect();
+    assert_eq!(spans, [(0.0, 4.0), (18.0, 21.0)]);
     // If all threads are sampled, it was really running, if only to wait.
     p.mode = Mode::Time;
     p.find_starts();

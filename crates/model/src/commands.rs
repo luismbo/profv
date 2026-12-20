@@ -7,6 +7,17 @@ pub enum Command {
     FlameGraph,
     FunctionList,
     Callers,
+    StackChart,
+    MarkerChart,
+    MarkerTable,
+    ZoomIntoBox,
+    ChartMarkers,
+    ZoomIntoMarker,
+    SelectMarkerTime,
+    SelectFromStart,
+    SelectFromEnd,
+    SelectToStart,
+    SelectToEnd,
     Timeline,
     OtherView,
     EarlierTime,
@@ -70,9 +81,13 @@ pub enum Place {
     FlameGraph,
     FunctionList,
     Callers,
+    StackChart,
+    MarkerChart,
+    MarkerTable,
     Timeline,
 }
 
+#[derive(Clone, Copy)]
 pub struct Item {
     /// The first one is shown in menus.
     pub keys: &'static [&'static str],
@@ -90,6 +105,17 @@ const fn item(keys: &'static [&'static str], text: &'static str, command: Comman
     Item { keys, text, command }
 }
 
+/// What to do with the time of a marker.
+const MARKER_TIME: [Item; 7] = [
+    item(&["RET"], "zoom into its time", Command::ZoomIntoMarker),
+    item(&["SPC"], "select its time", Command::SelectMarkerTime),
+    item(&["["], "select from its start", Command::SelectFromStart),
+    item(&["}"], "select from its end", Command::SelectFromEnd),
+    item(&["{"], "select up to its start", Command::SelectToStart),
+    item(&["]"], "select up to its end", Command::SelectToEnd),
+    item(&["u", "^"], "undo selection or zoom", Command::UndoTime),
+];
+
 pub const MAIN_MENU: &[Group] = &[
     Group {
         title: "Views",
@@ -98,6 +124,9 @@ pub const MAIN_MENU: &[Group] = &[
             item(&["1"], "call tree", Command::CallTree),
             item(&["2"], "flame graph", Command::FlameGraph),
             item(&["3"], "function list", Command::FunctionList),
+            item(&["4"], "stack chart", Command::StackChart),
+            item(&["5"], "marker chart", Command::MarkerChart),
+            item(&["6"], "marker table", Command::MarkerTable),
             item(&["S"], "callers and callees", Command::Callers),
             item(&["0"], "timeline", Command::Timeline),
             item(&["o"], "go to timeline, or back", Command::OtherView),
@@ -160,6 +189,46 @@ pub const MAIN_MENU: &[Group] = &[
         items: &[
             item(&["RET", "SPC"], "those of this function", Command::ShowSelected),
             item(&["u", "l"], "go back", Command::Back),
+        ],
+    },
+    Group {
+        title: "Stack chart",
+        place: Place::StackChart,
+        items: &[
+            item(&["RET", "SPC"], "zoom into its time", Command::ZoomIntoBox),
+            item(&["u", "^"], "undo zoom or selection", Command::UndoTime),
+            item(&["<right>", "TAB"], "next box", Command::NextBox),
+            item(&["<left>", "S-TAB"], "previous box", Command::PreviousBox),
+            item(&["e"], "markers above", Command::ChartMarkers),
+        ],
+    },
+    Group {
+        title: "Marker chart",
+        place: Place::MarkerChart,
+        items: &[
+            item(&["<right>", "TAB"], "next in its row", Command::NextBox),
+            item(&["<left>", "S-TAB"], "previous in its row", Command::PreviousBox),
+            MARKER_TIME[0],
+            MARKER_TIME[1],
+            MARKER_TIME[2],
+            MARKER_TIME[3],
+            MARKER_TIME[4],
+            MARKER_TIME[5],
+            MARKER_TIME[6],
+        ],
+    },
+    Group {
+        title: "Marker table",
+        place: Place::MarkerTable,
+        items: &[
+            item(&["O"], "sort by next column", Command::Sort),
+            MARKER_TIME[0],
+            MARKER_TIME[1],
+            MARKER_TIME[2],
+            MARKER_TIME[3],
+            MARKER_TIME[4],
+            MARKER_TIME[5],
+            MARKER_TIME[6],
         ],
     },
     Group {
@@ -233,6 +302,9 @@ mod tests {
             Place::FlameGraph,
             Place::FunctionList,
             Place::Callers,
+            Place::StackChart,
+            Place::MarkerChart,
+            Place::MarkerTable,
             Place::Timeline,
         ] {
             let groups = MAIN_MENU.iter().chain(TRANSFORM_MENU);

@@ -2,14 +2,16 @@
 
 use crate::flame::{FlameGraph, Position};
 use crate::keys::typed;
+use crate::markers::{self, Markers};
+use crate::stack::StackChart;
 use crate::tables::{Callers, Choose, Cursor, FunctionList, Picker};
 use crate::timeline::Timeline;
 use crate::tree::{Snapshot, TreeView};
-use model::FuncId;
 use model::commands::{self, Command, Group, MAIN_MENU, Place, TRANSFORM_MENU};
 use model::state::{Selection, State};
 use model::text::count_text;
 use model::view::{Transform, matches};
+use model::{FuncId, NodeId};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
@@ -42,6 +44,8 @@ pub struct App {
     pub callers: Option<Callers>,
     /// The view to go back to from the callers.
     before_callers: Place,
+    pub stack: StackChart,
+    pub markers: Markers,
     pub timeline: Timeline,
     /// What the views showed before the timeline's selection began to change,
     /// so that places without samples in some of it are not lost.
@@ -55,6 +59,9 @@ pub struct App {
     history: Vec<Option<Shown>>,
     /// Where the rows of the view were drawn.
     pub body: Rect,
+    /// The columns of it before charts of time, to line them up with the
+    /// timeline.
+    pub margin: usize,
     pub quit: bool,
 }
 
@@ -72,6 +79,8 @@ impl App {
             place: Place::CallTree,
             callers: None,
             before_callers: Place::CallTree,
+            stack: StackChart::new(),
+            markers: Markers::new(&state),
             timeline: Timeline::new(&state),
             before_selection: None,
             panel: None,
@@ -80,6 +89,7 @@ impl App {
             message,
             history,
             body: Rect::default(),
+            margin: 0,
             quit: false,
             state,
         }
@@ -94,20 +104,55 @@ impl App {
     pub fn selected(&self) -> Option<FuncId> {
         match self.place {
             Place::FunctionList => self.functions.selected(),
-            Place::FlameGraph => self.flame.selected.map(|node| self.state.view.func(node)),
+            // The stack chart selects there too.
+            Place::FlameGraph | Place::StackChart => {
+                self.flame.selected.map(|node| self.state.view.func(node))
+            }
             Place::Callers => self.callers.as_ref()?.selected(),
+            Place::MarkerChart | Place::MarkerTable => None,
             _ => self.tree.selected().map(|row| row.func),
         }
     }
 
-    /// The cursor of the view, and how many rows it has. The flame graph has
-    /// its own.
+    /// The cursor of the view, and how many rows it has. Graphs and charts have
+    /// their own.
     pub fn cursor(&mut self) -> (&mut Cursor, usize) {
         match (self.place, &mut self.callers) {
             (Place::FunctionList, _) => (&mut self.functions.cursor, self.functions.rows.len()),
             (Place::Callers, Some(callers)) => (&mut callers.cursor, callers.rows.len()),
+            (Place::MarkerTable, _) => (&mut self.markers.cursor, self.markers.rows.len()),
             _ => (&mut self.tree.cursor, self.tree.rows.len()),
         }
+    }
+
+    /// The thread of the stack chart: the one selected, or else the busiest.
+    pub fn chart_thread(&self) -> usize {
+        let selected = &self.state.selection().threads;
+        let mut busiest = self.timeline.order.iter().filter(|thread| selected.contains(thread));
+        busiest.next().copied().unwrap_or(0)
+    }
+
+    /// The time that charts show.
+    pub fn chart_range(&self) -> std::ops::Range<f64> {
+        self.timeline.shown().unwrap_or_else(|| self.state.profile.range.clone())
+    }
+
+    /// Update the stack chart after a change, and what is selected with it.
+    pub fn update_stack_chart(&mut self) {
+        self.stack.update(&self.state, self.chart_thread(), self.chart_range());
+        self.flame.selected = self.stack.node();
+    }
+
+    /// How many lanes of markers are above the stack chart.
+    pub fn lanes_above(&self) -> usize {
+        if !self.stack.markers {
+            return 0;
+        }
+        // Leave most of the room to the stacks.
+        markers::lanes_of_thread(&self.state, self.chart_thread())
+            .len()
+            .min(4)
+            .min(self.body.height as usize / 3)
     }
 
     pub fn key(&mut self, key: &str) {
@@ -206,6 +251,14 @@ impl App {
                     }
                     return;
                 }
+                let column = (event.column - self.body.x) as usize;
+                if matches!(self.place, Place::StackChart | Place::MarkerChart) {
+                    let Some(column) = column.checked_sub(self.margin) else { return };
+                    if self.press_in_chart(line, column) == Some(true) {
+                        self.key("RET");
+                    }
+                    return;
+                }
                 let (cursor, count) = self.cursor();
                 let row = cursor.top + line;
                 if row >= count {
@@ -222,10 +275,36 @@ impl App {
         }
     }
 
+    /// Select what is at `line` and `column` of a chart of time, and return
+    /// whether it already was, or `None` if there is nothing.
+    fn press_in_chart(&mut self, line: usize, column: usize) -> Option<bool> {
+        if self.place == Place::StackChart {
+            let depth = self.stack.top + line.checked_sub(self.lanes_above())?;
+            let was = self.stack.press(depth, column)?;
+            self.update_stack_chart();
+            return Some(was);
+        }
+        let range = self.chart_range();
+        let width = (self.body.width as usize).checked_sub(self.margin).filter(|w| *w > 0)?;
+        let selected = self.markers.selected();
+        let lane = self.markers.lanes.get(self.markers.top + line)?;
+        let cells = markers::cells(&self.state.profile, lane, &range, width, selected);
+        let &(_, marker) = cells.iter().find(|(columns, _)| columns.contains(&column))?;
+        self.markers.select(marker);
+        Some(selected == Some(marker))
+    }
+
     fn go(&mut self, by: isize) {
         if self.timeline.focused {
             self.timeline.go_to_row(by);
             return self.follow();
+        }
+        if self.place == Place::StackChart {
+            self.stack.go_deeper(by);
+            return self.update_stack_chart();
+        }
+        if self.place == Place::MarkerChart {
+            return self.markers.go_to_lane(&self.state.profile, by);
         }
         if self.place == Place::FlameGraph {
             let deeper = (by > 0) != self.flame.flipped;
@@ -243,7 +322,13 @@ impl App {
     fn run(&mut self, command: Command) {
         if matches!(
             command,
-            Command::CallTree | Command::FlameGraph | Command::FunctionList | Command::Callers
+            Command::CallTree
+                | Command::FlameGraph
+                | Command::FunctionList
+                | Command::Callers
+                | Command::StackChart
+                | Command::MarkerChart
+                | Command::MarkerTable
         ) {
             self.timeline.focused = false;
         }
@@ -251,11 +336,14 @@ impl App {
             // What is selected from now on is what the user wants.
             self.apply_selection();
             self.before_selection = None;
+            if command != Command::UndoTime {
+                self.markers.settle();
+            }
         }
         let page = (self.body.height as isize - 1).max(1);
         match command {
             Command::CallTree => {
-                if self.place == Place::FlameGraph {
+                if matches!(self.place, Place::FlameGraph | Place::StackChart) {
                     self.select_flame_in_tree();
                 }
                 self.place = Place::CallTree;
@@ -279,9 +367,47 @@ impl App {
                 };
                 self.callers = Callers::new(&self.state, func, history);
             }
-            Command::Timeline | Command::OtherView if !self.state.profile.is_timed() => {
+            Command::Timeline | Command::OtherView | Command::StackChart
+                if !self.state.profile.is_timed() =>
+            {
                 self.message = "This profile doesn't say when samples were taken".into();
             }
+            Command::StackChart => {
+                let node = self.node_to_show();
+                self.place = Place::StackChart;
+                self.update_stack_chart();
+                if let Some(node) = node {
+                    self.stack.select(&self.state, node);
+                    self.update_stack_chart();
+                }
+            }
+            Command::MarkerChart | Command::MarkerTable => {
+                let profile = &self.state.profile;
+                if profile.markers.is_empty() {
+                    self.message = match profile.records_markers {
+                        true => "This profile has no markers".into(),
+                        false => "The profiler, or the file's format, has no markers".into(),
+                    };
+                } else if command == Command::MarkerChart {
+                    self.place = Place::MarkerChart;
+                } else {
+                    self.place = Place::MarkerTable;
+                }
+            }
+            Command::ZoomIntoBox => {
+                let span = self.stack.span();
+                let profile = &self.state.profile;
+                if !span.is_some_and(|span| self.timeline.zoom_into(profile, &span)) {
+                    self.message = "This takes all the time shown: u zooms out".into();
+                }
+            }
+            Command::ChartMarkers => self.stack.markers = !self.stack.markers,
+            Command::ZoomIntoMarker
+            | Command::SelectMarkerTime
+            | Command::SelectFromStart
+            | Command::SelectFromEnd
+            | Command::SelectToStart
+            | Command::SelectToEnd => self.use_marker(command),
             Command::Timeline => {
                 self.timeline.open = !self.timeline.open;
                 self.timeline.focused = false;
@@ -416,11 +542,24 @@ impl App {
             | Command::ZoomBack
             | Command::ZoomForward => {}
             Command::NextBox | Command::PreviousBox => {
-                self.flame.go_aside(&self.state, command == Command::NextBox);
+                let forward = command == Command::NextBox;
+                match self.place {
+                    Place::StackChart => {
+                        self.stack.go_aside(forward);
+                        self.update_stack_chart();
+                    }
+                    Place::MarkerChart => self.markers.go_aside(forward),
+                    _ => {
+                        self.flame.go_aside(&self.state, forward);
+                    }
+                }
             }
             Command::Flip => {
                 self.flame.flipped = !self.flame.flipped;
                 self.flame.top = 0;
+            }
+            Command::Sort if self.place == Place::MarkerTable => {
+                self.markers.cycle_sort(&self.state.profile);
             }
             Command::Sort => self.functions.cycle_sort(&self.state),
             Command::Down => self.go(1),
@@ -452,9 +591,42 @@ impl App {
         self.before_selection = Some(shown);
     }
 
+    /// Choose the time to show from that of the selected marker.
+    fn use_marker(&mut self, command: Command) {
+        let Some(marker) = self.markers.selected() else {
+            self.message = "There is no marker here".into();
+            return;
+        };
+        let profile = &self.state.profile;
+        let marker = markers::times(profile, &profile.markers[marker]);
+        let shown = self.chart_range();
+        let full = self.timeline.range(profile);
+        let range = match command {
+            Command::SelectFromStart => marker.start..shown.end,
+            Command::SelectFromEnd => marker.end..shown.end,
+            Command::SelectToStart => shown.start..marker.start,
+            Command::SelectToEnd => shown.start..marker.end,
+            _ => marker,
+        };
+        let range = range.start.max(full.start)..range.end.min(full.end);
+        if range.is_empty() {
+            self.message = "That would leave no time to show".into();
+        } else if command == Command::ZoomIntoMarker {
+            if !self.timeline.zoom_into(profile, &range) {
+                self.message = "This takes all the time shown: u zooms out".into();
+            }
+        } else {
+            self.timeline.select(range);
+        }
+    }
+
     /// Show in the view what was running at the timeline's cursor.
     fn follow(&mut self) {
         self.apply_selection();
+        if self.place == Place::StackChart {
+            self.stack.go_to_time(self.timeline.time(&self.state.profile));
+            return self.update_stack_chart();
+        }
         let Some(node) = self.timeline.node(&self.state) else { return };
         self.before_selection = None;
         let path = self.state.view.nodes.items(node);
@@ -469,7 +641,7 @@ impl App {
                     self.functions.select(Some(func));
                 }
             }
-            Place::Callers => {}
+            Place::Callers | Place::MarkerChart | Place::MarkerTable => {}
             _ if self.tree.is_inverted() => self.tree.select_path(&self.state, &[func]),
             _ => self.tree.select_path(&self.state, &path),
         }
@@ -484,10 +656,12 @@ impl App {
         self.chosen(Choose::Thread, if only { 0 } else { thread + 1 });
     }
 
-    /// Show the flame graph, at what was selected in the view before.
-    fn show_flame_graph(&mut self) {
-        let node = match self.place {
-            Place::FlameGraph => return,
+    /// The call node of what is selected, to show it in a graph or chart.
+    fn node_to_show(&self) -> Option<NodeId> {
+        match self.place {
+            Place::FlameGraph | Place::StackChart | Place::MarkerChart | Place::MarkerTable => {
+                self.flame.selected
+            }
             Place::CallTree if !self.tree.is_inverted() => {
                 self.state.nearest_node(&self.tree.selected_path())
             }
@@ -499,7 +673,12 @@ impl App {
                     .filter(|&node| Some(self.state.view.func(node)) == self.selected());
                 current.or_else(|| self.state.main_node(self.selected()?))
             }
-        };
+        }
+    }
+
+    /// Show the flame graph, at what was selected in the view before.
+    fn show_flame_graph(&mut self) {
+        let node = self.node_to_show();
         self.flame.select(&self.state, node);
         self.place = Place::FlameGraph;
     }
@@ -575,6 +754,7 @@ impl App {
                 self.search = text;
                 self.match_search();
                 self.functions.update(&self.state, self.search.as_ref().map(|_| &*self.matching));
+                self.markers.update(&self.state, self.search.as_deref());
                 if self.search.is_some() {
                     let count = self.tree.show_matches(&self.state, &self.matching);
                     let selected = self.tree.selected().map(|row| row.func as usize);
@@ -591,7 +771,11 @@ impl App {
                     }
                     let functions = count_text(self.functions.rows.len(), "function");
                     let nodes = count_text(count, "call node");
-                    self.message = format!("{functions} in {nodes} match");
+                    let markers = count_text(self.markers.rows.len(), "marker");
+                    self.message = match self.place {
+                        Place::MarkerChart | Place::MarkerTable => format!("{markers} match"),
+                        _ => format!("{functions} in {nodes} match"),
+                    };
                 }
             }
         }
@@ -636,7 +820,7 @@ impl App {
 
     fn transform(&mut self, command: Command) {
         let Some(func) = self.need_function() else { return };
-        let in_graph = self.place == Place::FlameGraph;
+        let in_graph = matches!(self.place, Place::FlameGraph | Place::StackChart);
         let inverted = self.tree.is_inverted() && !in_graph;
         let shown = self.shown();
         let path = if in_graph { &shown.flame.selected } else { &self.tree.selected_path() };
@@ -644,7 +828,7 @@ impl App {
             Command::FocusNode | Command::MergeNode
                 if !in_graph && self.place != Place::CallTree =>
             {
-                self.message = "Only the call tree and flame graph have call nodes".into();
+                self.message = "There are no call nodes in this view".into();
                 return;
             }
             Command::FocusNode => Transform::FocusNode { path: path.clone(), inverted },
@@ -698,6 +882,10 @@ impl App {
         self.tree.restore(&self.state, &shown.tree);
         self.flame.restore(&self.state, &shown.flame);
         self.functions.update(&self.state, self.search.as_ref().map(|_| &*self.matching));
+        self.markers.update(&self.state, self.search.as_deref());
+        if self.place == Place::StackChart {
+            self.update_stack_chart();
+        }
         if let Some(callers) = self.callers.take() {
             let func = callers.func;
             self.callers = Callers::new(&self.state, func, callers.history);

@@ -219,6 +219,25 @@ impl Timeline {
         true
     }
 
+    /// Show `range` in every view, and the rest only here.
+    pub fn select(&mut self, range: Range<f64>) {
+        self.anchor = None;
+        self.spot = false;
+        self.selection = Some(range);
+    }
+
+    /// Show only the part of `range` that is here, and return whether that is
+    /// less than what is shown now.
+    pub fn zoom_into(&mut self, profile: &Profile, range: &Range<f64>) -> bool {
+        let shown = self.range(profile);
+        let range = range.start.max(shown.start)..range.end.min(shown.end);
+        if range.is_empty() || range == shown {
+            return false;
+        }
+        self.select(range);
+        self.zoom(profile)
+    }
+
     /// Undo the selection, or else the last zoom, and return whether there was
     /// one.
     pub fn back(&mut self) -> bool {

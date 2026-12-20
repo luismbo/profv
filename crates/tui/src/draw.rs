@@ -1,17 +1,19 @@
 //! Drawing the views. Colors are those of the terminal, to suit any theme.
 
 use crate::app::{App, Ask, Panel};
+use crate::markers::{self, Lane};
 use crate::tables::{Cursor, Picker, Relation, Sort};
 use crate::timeline::ticks;
 use model::commands::{Command, Group, Place};
 use model::layout::activity;
-use model::text::time_text;
-use model::{FuncId, Kind};
+use model::text::{count_text, time_text};
+use model::{FuncId, Kind, Marker, NodeId, Profile};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
+use std::ops::Range;
 
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
@@ -41,7 +43,22 @@ impl App {
         ])
         .areas(area);
         self.body = body;
-        if self.place == Place::FlameGraph {
+        self.draw_timeline(frame, strip);
+        let plot = self.timeline.plot.width > 0;
+        self.margin = match self.place {
+            Place::MarkerChart => self.left_width(area.width),
+            Place::StackChart if plot => self.left_width(area.width),
+            _ => 0,
+        };
+        let width = (body.width as usize).saturating_sub(self.margin);
+        if self.place == Place::StackChart {
+            self.stack.set_width(width);
+            self.update_stack_chart();
+            let lanes = self.lanes_above();
+            self.stack.scroll(body.height as usize - lanes);
+        } else if self.place == Place::MarkerChart {
+            self.markers.scroll(body.height as usize);
+        } else if self.place == Place::FlameGraph {
             self.flame.set_width(body.width as usize);
             self.flame.update(&self.state);
             self.flame.scroll(&self.state, body.height as usize);
@@ -53,19 +70,41 @@ impl App {
         let name = match self.place {
             Place::FunctionList => "Function list",
             Place::FlameGraph => "Flame graph",
+            Place::StackChart => "Stack chart",
+            Place::MarkerChart => "Marker chart",
+            Place::MarkerTable => "Markers",
             Place::Callers => "Callers and callees",
             _ if self.tree.is_inverted() => "Inverted call tree",
             _ => "Call tree",
         };
-        let text = format!(" {name}: {}", self.state.summary());
+        let text = match self.place {
+            Place::StackChart => {
+                let thread = &self.state.profile.threads[self.chart_thread()].name;
+                let filter = self.state.selection().range.is_some() || trail.is_some();
+                format!(" {name} of {thread:?}{}", if filter { ", in part" } else { "" })
+            }
+            Place::MarkerChart | Place::MarkerTable => {
+                let (shown, all) = (self.markers.rows.len(), self.state.profile.markers.len());
+                let count = if shown == all {
+                    count_text(all, "marker")
+                } else {
+                    format!("{shown} of {}", count_text(all, "marker"))
+                };
+                let selection = self.state.selection().text(&self.state.profile);
+                format!(" {name}: {count}, {selection}")
+            }
+            _ => format!(" {name}: {}", self.state.summary()),
+        };
         frame.render_widget(Paragraph::new(text).style(BAR.patch(BOLD)), title);
         if let Some(trail) = trail {
             frame.render_widget(trail, steps);
         }
-        self.draw_timeline(frame, strip);
         let (columns, rows) = match self.place {
             Place::FunctionList => self.function_rows(),
             Place::FlameGraph => self.flame_rows(),
+            Place::StackChart => self.stack_rows(width),
+            Place::MarkerChart => self.marker_lanes(width),
+            Place::MarkerTable => self.marker_rows(),
             Place::Callers => self.caller_rows(),
             _ => self.tree_rows(),
         };
@@ -74,7 +113,9 @@ impl App {
         frame.render_widget(Paragraph::new(rows), body);
         if empty {
             let searching = self.place == Place::FunctionList && self.search.is_some();
-            let text = if searching && self.state.tree.weight > 0.0 {
+            let text = if matches!(self.place, Place::MarkerChart | Place::MarkerTable) {
+                " No markers in the time, threads and search shown"
+            } else if searching && self.state.tree.weight > 0.0 {
                 " No function matches the search: s changes it"
             } else {
                 " Nothing to show"
@@ -84,15 +125,22 @@ impl App {
         self.draw_bottom(frame, bottom, panel);
     }
 
+    /// The columns for names before what shows time, in `width`.
+    fn left_width(&self, width: u16) -> usize {
+        let threads = self.state.profile.threads.iter().map(|t| t.name.as_str());
+        let lanes = self.markers.lanes.iter().map(|lane| lane.title.as_str());
+        let lanes = lanes.filter(|_| self.place == Place::MarkerChart);
+        let longest = threads.chain(lanes).map(|name| Line::raw(name).width()).max();
+        (longest.unwrap_or(0) + 2).min(width as usize / 4).max(1)
+    }
+
     fn draw_timeline(&mut self, frame: &mut Frame, area: Rect) {
         (self.timeline.names, self.timeline.plot) = Default::default();
         if area.height < 3 {
             return;
         }
+        let left = self.left_width(area.width) as u16;
         let profile = &self.state.profile;
-        let name_width = |t: &model::Thread| Line::raw(t.name.as_str()).width();
-        let longest = profile.threads.iter().map(name_width).max().unwrap_or(0);
-        let left = (longest + 2).min(area.width as usize / 4).max(1) as u16;
         let [info, axis, rows] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
                 .areas(area);
@@ -271,31 +319,159 @@ impl App {
         );
         let lines = (0..height).map(|line| {
             let depth = self.flame.depth_of_line(line, height);
-            let mut spans = Vec::new();
-            let mut column = 0;
-            let mut last_color = None;
-            for cell in self.flame.rows.get(depth).into_iter().flatten() {
-                let func = state.view.func(cell.node);
-                let mut color = self.box_color(func, cell.several);
-                if cell.start > column {
-                    spans.push(Span::raw(" ".repeat(cell.start - column)));
-                } else if last_color == Some(color.0) {
-                    // Set it apart from the one next to it.
-                    color.0 = color.1;
-                }
-                last_color = Some(color.0);
-                column = cell.end;
-                let mut style = Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(color.0));
-                if Some(cell.node) == self.flame.selected {
-                    // Reversed, narrow ones would look like gaps.
-                    style = BOLD.fg(Color::Indexed(231)).bg(Color::Indexed(27));
-                }
-                let text = fit(state.label(func), cell.end - cell.start);
-                spans.push(Span::styled(text, style));
-            }
-            Line::from(spans)
+            let cells = self.flame.rows.get(depth).into_iter().flatten();
+            self.boxes(
+                0,
+                cells.map(|cell| {
+                    let selected = Some(cell.node) == self.flame.selected;
+                    (cell.start..cell.end, cell.node, cell.several, selected)
+                }),
+            )
         });
         (details, lines.collect())
+    }
+
+    /// A row of boxes after `margin`, from the columns and call node of each,
+    /// whether it stands for several, and whether it is selected.
+    fn boxes(
+        &self,
+        margin: usize,
+        cells: impl Iterator<Item = (Range<usize>, NodeId, bool, bool)>,
+    ) -> Line<'static> {
+        let mut spans = vec![Span::raw(" ".repeat(margin))];
+        let mut column = 0;
+        let mut last_color = None;
+        for (columns, node, several, selected) in cells {
+            let func = self.state.view.func(node);
+            let mut color = self.box_color(func, several);
+            if columns.start > column {
+                spans.push(Span::raw(" ".repeat(columns.start - column)));
+            } else if last_color == Some(color.0) {
+                // Set it apart from the one next to it.
+                color.0 = color.1;
+            }
+            last_color = Some(color.0);
+            column = columns.end;
+            let text = fit(self.state.label(func), columns.len());
+            spans.push(Span::styled(text, box_style(color.0, selected)));
+        }
+        spans.into()
+    }
+
+    /// The boxes of the stack chart, below markers and what is selected.
+    fn stack_rows(&mut self, width: usize) -> (String, Vec<Line<'static>>) {
+        let Some((node, span)) = self.stack.node().zip(self.stack.span()) else {
+            return (String::new(), Vec::new());
+        };
+        let details = format!(
+            " {} at {}  {}",
+            time_text(span.end - span.start),
+            time_text(span.start),
+            self.state.label(self.state.view.func(node)),
+        );
+        let above = self.lanes_above();
+        let lanes = markers::lanes_of_thread(&self.state, self.chart_thread());
+        let lanes = lanes.iter().take(above);
+        let mut lines: Vec<_> =
+            lanes.map(|lane| self.marker_boxes(String::new(), lane, width, None)).collect();
+        let depths = self.stack.top..self.stack.depths();
+        lines.extend(depths.take(self.body.height as usize - above).map(|depth| {
+            let cells = self.stack.cells(depth).into_iter();
+            self.boxes(
+                self.margin,
+                cells.map(|cell| {
+                    let selected = self.stack.is_selected(depth, &cell);
+                    (cell.start..cell.end, cell.node, false, selected)
+                }),
+            )
+        }));
+        (details, lines)
+    }
+
+    /// The boxes of a lane of markers, after its title.
+    fn marker_boxes(
+        &self,
+        title: String,
+        lane: &Lane,
+        width: usize,
+        selected: Option<usize>,
+    ) -> Line<'static> {
+        let title = match self.margin {
+            0 => String::new(),
+            margin => fit(&title, margin - 1) + " ",
+        };
+        let mut spans = vec![Span::raw(title)];
+        let mut column = 0;
+        let mut shaded = false;
+        let profile = &self.state.profile;
+        if width == 0 {
+            return spans.into();
+        }
+        for (columns, i) in markers::cells(profile, lane, &self.chart_range(), width, selected) {
+            let marker = &profile.markers[i];
+            let gap = columns.start > column;
+            if gap {
+                spans.push(Span::raw(" ".repeat(columns.start - column)));
+            }
+            // Set those next to each other apart.
+            shaded = !gap && !shaded;
+            column = columns.end;
+            let color = markers::color(marker.kind) - if shaded { 36 } else { 0 };
+            let text =
+                marker_text(marker, lane.title.is_empty() && self.place == Place::StackChart);
+            let style = box_style(color, selected == Some(i));
+            spans.push(Span::styled(fit(&text, columns.len()), style));
+        }
+        spans.into()
+    }
+
+    /// The marker chart, below what is selected.
+    fn marker_lanes(&mut self, width: usize) -> (String, Vec<Line<'static>>) {
+        let selected = self.markers.selected();
+        let Some(i) = selected else { return (String::new(), Vec::new()) };
+        let profile = &self.state.profile;
+        let marker = &profile.markers[i];
+        let thread = marker.thread.map_or("every thread", |t| &profile.threads[t].name);
+        let details = format!(
+            " {} at {}, {thread}  {}",
+            marker_length(profile, marker),
+            time_text(marker.start),
+            marker_text(marker, true),
+        );
+        let lanes = self.markers.lanes.iter().skip(self.markers.top);
+        let lines = lanes
+            .take(self.body.height as usize)
+            .map(|lane| self.marker_boxes(lane.title.clone(), lane, width, selected));
+        (details, lines.collect())
+    }
+
+    fn marker_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let visible = self.visible();
+        let profile = &self.state.profile;
+        let rows = visible.map(|i| {
+            let marker = &profile.markers[self.markers.rows[i]];
+            let numbers =
+                format!("{:>12} {:>12}  ", time_text(marker.start), marker_length(profile, marker));
+            let thread = marker.thread.map(|t| format!("  [{}]", profile.threads[t].name));
+            let mut line = self.row(
+                i == self.markers.cursor.selected,
+                numbers,
+                "",
+                Span::raw(marker_text(marker, true)),
+            );
+            line.spans.push(Span::styled(thread.unwrap_or_default(), DIM));
+            line
+        });
+        let rows = rows.collect();
+        let mark = |sort, name| {
+            if self.markers.sort == sort { format!("▾{name}") } else { String::from(name) }
+        };
+        let (start, length, name) = (
+            mark(markers::Sort::Start, "Start"),
+            mark(markers::Sort::Duration, "Duration"),
+            mark(markers::Sort::Name, "Marker"),
+        );
+        (format!("{start:>12} {length:>12}  {name}"), rows)
     }
 
     /// The color of a box, of the 256 that terminals have, and another to use
@@ -403,6 +579,8 @@ impl App {
                 let is_on = |command| match command {
                     Command::Invert => Some(self.tree.is_inverted()),
                     Command::Flip => Some(self.flame.flipped),
+                    Command::ChartMarkers => Some(self.stack.markers),
+                    Command::Timeline => Some(self.timeline.open),
                     _ => None,
                 };
                 let mut lines = vec![Line::styled(format!(" {title}"), BAR)];
@@ -448,6 +626,31 @@ impl App {
         frame.render_widget(Paragraph::new(line), area);
         frame.set_cursor_position((area.x + (column as u16).min(area.width - 1), area.y));
     }
+}
+
+fn box_style(color: u8, selected: bool) -> Style {
+    if selected {
+        // Reversed, narrow ones would look like gaps.
+        BOLD.fg(Color::Indexed(231)).bg(Color::Indexed(27))
+    } else {
+        Style::new().fg(Color::Indexed(16)).bg(Color::Indexed(color))
+    }
+}
+
+/// What to call `marker`: its name and details, or if only one is needed, the
+/// details, as its name is nearby.
+fn marker_text(marker: &Marker, with_name: bool) -> String {
+    match &marker.details {
+        Some(details) if with_name => format!("{}: {details}", marker.name),
+        Some(details) => details.clone(),
+        None => marker.name.clone(),
+    }
+}
+
+fn marker_length(profile: &Profile, marker: &Marker) -> String {
+    let times = markers::times(profile, marker);
+    let unfinished = if marker.end.is_none() { "+" } else { "" };
+    format!("{}{unfinished}", time_text(times.end - times.start))
 }
 
 /// `name` in exactly `width` columns. Very narrow ones are left blank.
