@@ -6,7 +6,7 @@ use crate::selection::{find_function, open, parse_time, select, shown};
 use anyhow::{Context, Result, bail};
 use clap::ArgMatches;
 use model::inverted::InvertedTree;
-use model::state::Selection;
+use model::state::{Selection, State};
 use model::stats;
 use model::view::matches as matches_text;
 use model::{FuncId, Marker, Profile};
@@ -211,6 +211,9 @@ fn diff(options: &Diff, matches: &ArgMatches) -> Result<String> {
             unit_name(new.profile.unit)
         );
     }
+    if options.tree {
+        return diff_tree(options, &old, &new);
+    }
     let mut changes = model::diff::compare(&old, &new, absolute);
     if options.by_total {
         changes.sort_by(|a, b| {
@@ -225,7 +228,7 @@ fn diff(options: &Diff, matches: &ArgMatches) -> Result<String> {
     if let Some(search) = &options.search {
         changes.retain(|change| matches_text(search, &label(change)));
     }
-    let count = limited(changes.len(), options.limit);
+    let count = limited(changes.len(), options.limit.unwrap_or(40));
     let left = changes.len() - count;
     if options.json {
         let mut value = json_start("diff", &options.new, &new.profile);
@@ -255,51 +258,160 @@ fn diff(options: &Diff, matches: &ArgMatches) -> Result<String> {
     let mut out = warnings(&old.profile) + &warnings(&new.profile);
     writeln!(out, "Old: {}", old.summary())?;
     writeln!(out, "New: {}\n", new.summary())?;
-    let unit = unit_name(new.profile.unit);
-    let (own, total) = if absolute {
-        (format!("Self ({unit})"), format!("Total ({unit})"))
-    } else {
-        ("Self %".to_owned(), "Total %".to_owned())
-    };
-    let width = if absolute { 10 } else { 6 };
-    let all = 3 * width + 4;
-    writeln!(out, "{own:>all$}  {total:>all$}")?;
-    let (o, n, c) = ("Old", "New", "Change");
-    writeln!(
-        out,
-        "{o:>width$} {n:>width$} {c:>w$}  {o:>width$} {n:>width$} {c:>w$}  Function",
-        w = width + 2
-    )?;
-    // Missing from one of them, which "0.0" would not tell.
-    let amount = |id: Option<u32>, value: f64| match id {
-        Some(_) if absolute => weight_text(value, new.profile.unit),
-        Some(_) => format!("{value:.1}"),
-        None => "-".into(),
-    };
-    let change_text = |value: f64| {
-        let text = if absolute {
-            weight_text(value.abs(), new.profile.unit)
-        } else {
-            format!("{:.1}", value.abs())
-        };
-        if value < 0.0 { format!("-{text}") } else { format!("+{text}") }
-    };
+    let amounts = Amounts { unit: absolute.then_some(new.profile.unit) };
+    writeln!(out, "{}  {}", amounts.title("Self"), amounts.title("Total"))?;
+    writeln!(out, "{}  {}  Function", amounts.headings(), amounts.headings())?;
     for change in &changes[..count] {
-        writeln!(
-            out,
-            "{:>width$} {:>width$} {:>w$}  {:>width$} {:>width$} {:>w$}  {}",
-            amount(change.old, change.old_own),
-            amount(change.new, change.new_own),
-            change_text(change.own()),
-            amount(change.old, change.old_total),
-            amount(change.new, change.new_total),
-            change_text(change.total()),
-            label(change),
-            w = width + 2,
-        )?;
+        let (own, total) = (amounts.columns(change, false), amounts.columns(change, true));
+        writeln!(out, "{own}  {total}  {}", label(change))?;
     }
     if left > 0 {
         writeln!(out, "\n{} more: use --limit 0 to show all", count_text(left, "function"))?;
+    }
+    Ok(out)
+}
+
+/// How `diff` writes numbers: percentages, or amounts in `unit`.
+struct Amounts {
+    unit: Option<model::Unit>,
+}
+
+impl Amounts {
+    fn width(&self) -> usize {
+        if self.unit.is_some() { 10 } else { 6 }
+    }
+
+    /// The value of something in one profile, or "-" if it is not there,
+    /// which "0.0" would not tell.
+    fn value(&self, there: bool, value: f64) -> String {
+        match self.unit {
+            _ if !there => "-".into(),
+            Some(unit) => weight_text(value, unit),
+            None => format!("{value:.1}"),
+        }
+    }
+
+    fn change(&self, value: f64) -> String {
+        let text = match self.unit {
+            Some(unit) => weight_text(value.abs(), unit),
+            None => format!("{:.1}", value.abs()),
+        };
+        if value < 0.0 { format!("-{text}") } else { format!("+{text}") }
+    }
+
+    /// The title of `what`, over columns of old, new and change.
+    fn title(&self, what: &str) -> String {
+        let all = 3 * self.width() + 4;
+        let title = match self.unit {
+            Some(unit) => format!("{what} ({})", unit_name(unit)),
+            None => format!("{what} %"),
+        };
+        format!("{title:>all$}")
+    }
+
+    fn headings(&self) -> String {
+        let (o, n, c, w) = ("Old", "New", "Change", self.width());
+        format!("{o:>w$} {n:>w$} {c:>0$}", w + 2)
+    }
+
+    fn columns(&self, change: &model::diff::Change, total: bool) -> String {
+        let w = self.width();
+        let (old, new, delta) = if total {
+            (change.old_total, change.new_total, change.total())
+        } else {
+            (change.old_own, change.new_own, change.own())
+        };
+        let (old, new) =
+            (self.value(change.old.is_some(), old), self.value(change.new.is_some(), new));
+        format!("{old:>w$} {new:>w$} {:>1$}", self.change(delta), w + 2)
+    }
+}
+
+fn diff_tree(options: &Diff, old: &State, new: &State) -> Result<String> {
+    use model::diff::{Change, children};
+    let absolute = options.absolute;
+    let amounts = Amounts { unit: absolute.then_some(new.profile.unit) };
+    let limit = options.limit.unwrap_or(200);
+    let big = |change: &Change| {
+        let share = |state: &State, id: Option<u32>| {
+            id.map_or(0.0, |id| state.percent(state.tree.total[id as usize]))
+        };
+        share(old, change.old).max(share(new, change.new)) >= options.min_percent
+    };
+    let mut lines: Vec<(usize, Change)> = Vec::new();
+    // Those left out by each of the options.
+    let (mut small, mut deep, mut late) = (0, 0, 0);
+    let mut pending: Vec<(Change, usize)> = Vec::new();
+    // The nodes of each tree to list the callees of, and their depth.
+    type Next = Option<((Option<u32>, Option<u32>), usize)>;
+    let mut next: Next = Some(((None, None), 0));
+    while let Some((parents, depth)) = next {
+        let mut below = children(old, new, parents, absolute);
+        if options.depth > 0 && depth >= options.depth {
+            deep += below.len();
+        } else {
+            let count = below.len();
+            below.retain(big);
+            small += count - below.len();
+            pending.extend(below.into_iter().rev().map(|change| (change, depth)));
+        }
+        if limit > 0 && lines.len() >= limit {
+            late = pending.len();
+            break;
+        }
+        next = pending.pop().map(|(change, depth)| {
+            let parents = (change.old, change.new);
+            lines.push((depth, change));
+            (parents, depth + 1)
+        });
+    }
+    let name = |change: &Change| match change.new {
+        Some(node) => new.labels[new.view.func(node) as usize].clone(),
+        None => old.labels[old.view.func(change.old.unwrap_or_default()) as usize].clone(),
+    };
+    if options.json {
+        let mut value = json_start("diff", &options.new, &new.profile);
+        value["old"] = json_start("diff", &options.old, &old.profile);
+        value["old"]["shown"] = json_shown(old);
+        value["shown"] = json_shown(new);
+        let suffix = if absolute { "" } else { "Percent" };
+        value["nodes"] = lines
+            .iter()
+            .map(|(depth, change)| {
+                let mut node = json!({"depth": depth, "name": name(change)});
+                node[format!("oldSelf{suffix}")] = json!(change.old_own);
+                node[format!("newSelf{suffix}")] = json!(change.new_own);
+                node[format!("oldTotal{suffix}")] = json!(change.old_total);
+                node[format!("newTotal{suffix}")] = json!(change.new_total);
+                node["totalChange"] = json!(change.total());
+                node
+            })
+            .collect();
+        value["omittedSubtrees"] = json!({"byMinPercent": small, "byDepth": deep, "byLimit": late});
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&old.profile) + &warnings(&new.profile);
+    writeln!(out, "Old: {}", old.summary())?;
+    writeln!(out, "New: {}\n", new.summary())?;
+    writeln!(out, "{}", amounts.title("Total"))?;
+    writeln!(out, "{}  Function", amounts.headings())?;
+    for (depth, change) in &lines {
+        let indent = "  ".repeat(*depth);
+        writeln!(out, "{}  {indent}{}", amounts.columns(change, true), name(change))?;
+    }
+    let mut notes = Vec::new();
+    if small > 0 {
+        let percent = options.min_percent;
+        notes.push(format!("{small} with less than {percent}% in both (--min-percent)"));
+    }
+    if deep > 0 {
+        notes.push(format!("{deep} deeper (--depth)"));
+    }
+    if late > 0 {
+        notes.push(format!("{late} more (--limit)"));
+    }
+    if !notes.is_empty() {
+        writeln!(out, "\nSubtrees left out: {}", notes.join(", "))?;
     }
     Ok(out)
 }

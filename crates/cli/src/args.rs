@@ -150,11 +150,21 @@ pub struct Diff {
     #[arg(short, long)]
     pub absolute: bool,
     /// Show only functions whose name has any of these strings
-    #[arg(short, long, value_name = "TEXT,...")]
+    #[arg(short, long, value_name = "TEXT,...", conflicts_with = "tree")]
     pub search: Option<String>,
-    /// Show this many functions, or 0 for all
-    #[arg(short = 'n', long, value_name = "N", default_value_t = 40)]
-    pub limit: usize,
+    /// Compare call trees, with the calls that changed most first
+    #[arg(long)]
+    pub tree: bool,
+    /// Leave out calls with less than this percentage of the samples in both
+    #[arg(short, long, value_name = "PERCENT", default_value_t = 1.0, requires = "tree")]
+    pub min_percent: f64,
+    /// Show this many levels of the tree, or 0 for all
+    #[arg(short, long, value_name = "N", default_value_t = 0, requires = "tree")]
+    pub depth: usize,
+    /// Show this many functions, or lines of the tree, or 0 for all [default: 40 functions, or
+    /// 200 lines]
+    #[arg(short = 'n', long, value_name = "N")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Args)]

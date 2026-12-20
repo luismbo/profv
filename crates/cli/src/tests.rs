@@ -245,3 +245,21 @@ fn diff() {
     );
     assert_eq!(json["omitted"], 4);
 }
+
+#[test]
+fn diff_tree() {
+    let old = folded();
+    let new = File::new("main;parse;read 2\nmain;parse;alloc 2\nmain;write 4\n");
+    let text = old.run(&format!("diff {} --tree -m 15", new.0.display())).unwrap();
+    let lines: Vec<_> = text.lines().skip(5).map(str::trim_end).collect();
+    let words = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(words(lines[0]), ["100.0", "100.0", "+0.0", "main"]);
+    assert_eq!(words(lines[1]), ["-", "50.0", "+50.0", "write"]);
+    assert_eq!(words(lines[2]), ["80.0", "50.0", "-30.0", "parse"]);
+    assert!(lines[3].ends_with("      read"), "{:?}", lines[3]);
+    assert!(text.contains("Subtrees left out: 2 with less than 15% in both"), "{text}");
+    let json = old.json(&format!("diff {} --tree", new.0.display()));
+    assert_eq!(json["nodes"][2]["depth"], 1);
+    assert_eq!(json["nodes"][2]["oldTotalPercent"], 80.0);
+    assert!(old.error(&format!("diff {} --depth 2", new.0.display())).contains("--tree"));
+}

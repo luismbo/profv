@@ -6,10 +6,10 @@
 
 use crate::state::State;
 use crate::stats;
-use crate::{FuncId, Profile};
+use crate::{FuncId, NodeId, Profile};
 use std::collections::HashMap;
 
-/// A function, in both profiles or one of them.
+/// A function, or a node of the call tree, in both profiles or one of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub old: Option<FuncId>,
@@ -82,6 +82,54 @@ pub fn compare(old: &State, new: &State, absolute: bool) -> Vec<Change> {
     changes
 }
 
+/// The callees of `parents`, nodes of the old and new call trees, or the
+/// roots, paired by function, by how much their total changed, most first.
+/// Their own and total values are as those of `compare`.
+pub fn children(
+    old: &State,
+    new: &State,
+    parents: (Option<NodeId>, Option<NodeId>),
+    absolute: bool,
+) -> Vec<Change> {
+    let value = |state: &State, weight: f64| if absolute { weight } else { state.percent(weight) };
+    let none =
+        Change { old: None, new: None, old_own: 0.0, old_total: 0.0, new_own: 0.0, new_total: 0.0 };
+    let mut changes: Vec<Change> = Vec::new();
+    let mut found: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    // A parent in one only has children in that one.
+    if parents.0.is_some() || parents.1.is_none() {
+        for node in old.tree.children(parents.0) {
+            found.insert(key(&old.profile, old.view.func(node)), changes.len());
+            let (own, total) = (old.tree.own[node as usize], old.tree.total[node as usize]);
+            let change = Change {
+                old: Some(node),
+                old_own: value(old, own),
+                old_total: value(old, total),
+                ..none.clone()
+            };
+            changes.push(change);
+        }
+    }
+    if parents.1.is_some() || parents.0.is_none() {
+        for node in new.tree.children(parents.1) {
+            let i = *found.entry(key(&new.profile, new.view.func(node))).or_insert_with(|| {
+                changes.push(none.clone());
+                changes.len() - 1
+            });
+            let change = &mut changes[i];
+            change.new = Some(node);
+            change.new_own = value(new, new.tree.own[node as usize]);
+            change.new_total = value(new, new.tree.total[node as usize]);
+        }
+    }
+    // The bigger first, if they changed as much.
+    let most = |c: &Change| c.old_total.max(c.new_total);
+    changes.sort_by(|a, b| {
+        b.total().abs().total_cmp(&a.total().abs()).then(most(b).total_cmp(&most(a)))
+    });
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +177,25 @@ mod tests {
         let absolute = compare(&old, &new, true);
         let a = absolute.iter().find(|c| c.old == Some(1)).unwrap();
         assert_eq!((a.old_own, a.new_own, a.own()), (3.0, 1.0, -2.0));
+    }
+
+    #[test]
+    fn trees() {
+        let old = letters("mab", &[("ma", 3), ("mab", 1)]);
+        let new = letters("bam", &[("ma", 1), ("mb", 1), ("mab", 2)]);
+        let roots = children(&old, &new, (None, None), false);
+        assert_eq!(roots.len(), 1);
+        assert_eq!((roots[0].old_total, roots[0].new_total), (100.0, 100.0));
+        let below = children(&old, &new, (roots[0].old, roots[0].new), false);
+        let name =
+            |c: &Change| new.profile.funcs[new.view.func(c.new.unwrap()) as usize].name.clone();
+        let rows: Vec<_> = below.iter().map(|c| (name(c), c.old_total, c.new_total)).collect();
+        assert_eq!(rows, [("a".to_owned(), 100.0, 75.0), ("b".to_owned(), 0.0, 25.0)]);
+        // Only in the new one.
+        let b = &below[1];
+        assert_eq!(b.old, None);
+        assert!(children(&old, &new, (b.old, b.new), false).is_empty());
+        let under_a = children(&old, &new, (below[0].old, below[0].new), true);
+        assert_eq!((under_a[0].old_total, under_a[0].new_total), (1.0, 2.0));
     }
 }

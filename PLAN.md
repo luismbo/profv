@@ -186,7 +186,8 @@ pinned, and code that uses it stays in the `gui` crate.
    and Firefox's own format. `diff OLD NEW` lists functions by how much
    their share of each profile changed, or with `--absolute` their amounts,
    with the options of other reports applied to both; functions are the same
-   if their names and groups are. Still to do: comparing call trees, and
+   if their names and groups are. `diff --tree` merges both call trees by
+   paths of functions, with the calls that changed most first. Still to do:
    comparisons in the TUI and GUI.
 
 ## Risks
