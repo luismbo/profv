@@ -832,6 +832,14 @@ fn pictures() {
         return;
     }
     let read = || read(&file);
+    // Without the folders of files, which are of this computer.
+    let shown = || {
+        let mut profile = read();
+        for func in &mut profile.funcs {
+            func.file = func.file.take().map(|f| f.rsplit('/').next().unwrap_or(&f).to_owned());
+        }
+        profile
+    };
     if let Some(name) = std::env::var_os("SOURCE_FUNCTION") {
         let mut s = Screen::new(read(), 1280.0, 800.0, true);
         let viewer = s.viewer.clone();
@@ -847,7 +855,8 @@ fn pictures() {
         s.picture(&directory.join("assembly.png"));
         return;
     }
-    let mut s = Screen::new(read(), 1280.0, 800.0, true);
+    tour(shown(), &directory.join("tour"));
+    let mut s = Screen::new(shown(), 1280.0, 800.0, true);
     s.picture(&directory.join("start.png"));
     s.drag(s.in_track(0, 0.35), s.in_track(0, 0.6));
     let other = s.read(|v| v.state.profile.threads.len().min(2) - 1);
@@ -888,6 +897,57 @@ fn pictures() {
     s.picture(&directory.join("stack-markers.png"));
     s.keys("6 down down");
     s.picture(&directory.join("marker-sidebar.png"));
+}
+
+/// Pictures of a tour of `profile` in `directory`, with a list of them and
+/// how long each is shown, for ffmpeg.
+fn tour(profile: Profile, directory: &Path) {
+    std::fs::create_dir_all(directory).unwrap();
+    let mut s = Screen::new(profile, 1280.0, 800.0, true);
+    let mut list = String::new();
+    let mut count = 0;
+    let mut frame = |s: &mut Screen, seconds: f32| {
+        let name = format!("{count:03}.png");
+        s.picture(&directory.join(&name));
+        list.push_str(&format!("file '{name}'\nduration {seconds}\n"));
+        count += 1;
+        name
+    };
+    frame(&mut s, 1.5);
+    // Selecting a time, which the call tree follows.
+    let (from, to) = (s.in_track(0, 0.22), s.in_track(0, 0.62));
+    s.go(from, false);
+    s.press(from, MouseButton::Left, Modifiers::default());
+    for step in 1..=16 {
+        let x = from.x + (to.x - from.x) * (step as f32 / 16.0);
+        s.go(point(x, from.y), true);
+        frame(&mut s, 0.06);
+    }
+    s.release(to, MouseButton::Left, Modifiers::default());
+    frame(&mut s, 1.5);
+    for _ in 0..3 {
+        s.keys("down");
+        frame(&mut s, 0.4);
+    }
+    s.keys("right");
+    frame(&mut s, 1.2);
+    // The same samples in other views.
+    s.keys("2");
+    frame(&mut s, 1.2);
+    let bounds = s.read(|v| v.graphs.bounds);
+    s.go(point(bounds.left() + px(500.0), bounds.bottom() - px(60.0)), false);
+    frame(&mut s, 1.8);
+    s.keys("4");
+    frame(&mut s, 1.2);
+    s.go(point(bounds.left() + px(600.0), bounds.top() + px(70.0)), false);
+    frame(&mut s, 1.8);
+    s.keys("3");
+    frame(&mut s, 1.8);
+    s.keys("5");
+    let last = frame(&mut s, 1.8);
+    // The last is listed again, or its time is lost.
+    list.push_str(&format!("file '{last}'\n"));
+    std::fs::write(directory.join("frames.txt"), list).unwrap();
 }
 
 #[test]

@@ -17,7 +17,12 @@ each line and instruction, and compares two profiles. `profv web` opens a
 profile in the Firefox Profiler, and `profv export` writes it for other
 programs.
 
-See the [web page](https://luismbo.github.io/profv) for pictures.
+See [its page](https://luismbo.github.io/profv/) for more pictures, a
+video, and the terminal interface.
+
+![A stack chart of the main thread, with the phases that the program marked, under a timeline of three threads](https://luismbo.github.io/profv/images/stack-markers.png)
+
+![A flame graph of a selected time range of the main thread](https://luismbo.github.io/profv/images/flame.png)
 
 ## Formats
 

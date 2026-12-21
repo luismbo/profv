@@ -998,8 +998,12 @@ fn pictures() {
         return;
     };
     let directory = std::path::Path::new(&directory);
-    let profile =
+    let mut profile =
         formats::read_file(std::path::Path::new(&file), &formats::Options::default()).unwrap();
+    // Without the folders of files, which are of this computer.
+    for func in &mut profile.funcs {
+        func.file = func.file.take().map(|f| f.rsplit('/').next().unwrap_or(&f).to_owned());
+    }
     let selection = Selection::first(&profile);
     let mut app = App::new(State::new(profile, selection, ViewOptions::default()));
     let save = |app: &mut App, name: &str| {
@@ -1008,4 +1012,43 @@ fn pictures() {
     save(&mut app, "tui.html");
     press(&mut app, "?");
     save(&mut app, "tui-menu.html");
+    press(&mut app, "? 2");
+    save(&mut app, "tui-flame.html");
+    // A tour, as frames that the page shows in turn, each for some time.
+    let selection = Selection::first(&app.state.profile);
+    let profile = app.state.profile.clone();
+    let mut app = App::new(State::new(profile, selection, ViewOptions::default()));
+    let mut frames = Vec::new();
+    let mut frame = |app: &mut App, keys: &str, ms: u32| {
+        if !keys.is_empty() {
+            press(app, keys);
+        }
+        frames.push(serde_json::json!({"ms": ms, "html": screen_html(app, 128, 30)}));
+    };
+    frame(&mut app, "", 1800);
+    for _ in 0..4 {
+        frame(&mut app, "n", 350);
+    }
+    frame(&mut app, "<right>", 900);
+    frame(&mut app, "o", 900);
+    for _ in 0..3 {
+        frame(&mut app, "<right>", 250);
+    }
+    frame(&mut app, "C-SPC", 400);
+    for _ in 0..8 {
+        frame(&mut app, "S-<right>", 250);
+    }
+    frame(&mut app, "o", 1600);
+    frame(&mut app, "2", 1800);
+    for _ in 0..5 {
+        frame(&mut app, "<right>", 400);
+    }
+    frame(&mut app, "RET", 1600);
+    frame(&mut app, "u", 900);
+    frame(&mut app, "4", 1800);
+    frame(&mut app, "?", 2500);
+    frame(&mut app, "?", 300);
+    // Inside a <script> element.
+    let json = serde_json::to_string(&frames).unwrap().replace("</", "<\\/");
+    std::fs::write(directory.join("tui-tour.json"), json).unwrap();
 }

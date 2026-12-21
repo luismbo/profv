@@ -46,5 +46,8 @@ footer { margin-top: 80px; padding-block: 24px 48px; color: var(--soft); font-si
 .term { background: #1c1c1c; color: #d0d0d0; border: 0; font-size: 12.5px; line-height: 1.35;
   padding: 12px 14px; white-space: pre; }
 .term span { display: inline; }
-.shots { display: grid; gap: 28px; margin-top: 20px; }
+.shots { display: grid; gap: 36px; margin-top: 20px; }
+.shots figure { display: flex; flex-direction: column; gap: 10px; }
+.shots figcaption p { margin: 0; }
+.player button { align-self: flex-start; margin-top: 0; }
 .downloads td:first-child { white-space: nowrap; }

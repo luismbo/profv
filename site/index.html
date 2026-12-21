@@ -24,8 +24,14 @@
   are in the terminal, and its reports are text or JSON, for scripts and
   agents.</p>
   <figure class="hero">
-    <img style="display:block" src="images/stack-markers.png" width="1280" height="800"
-         alt="A stack chart of the main thread, with the phases that the program marked above it, under a timeline of three threads.">
+    <video id="tour" autoplay muted loop playsinline width="1280" height="800"
+           poster="images/start.png" src="images/tour.mp4"
+           aria-label="Selecting a time range in the timeline. The call tree follows, and then the same samples are shown as a flame graph, a stack chart, a list of functions and a chart of markers."></video>
+    <img src="images/start.png" width="1280" height="800"
+         alt="A call tree under a timeline of three threads.">
+    <button type="button" onclick="const v = document.getElementById('tour');
+      if (v.paused) v.play(); else v.pause();
+      this.textContent = v.paused ? 'Play' : 'Pause'">Pause</button>
   </figure>
 </header>
 
@@ -34,6 +40,13 @@
   <p>They all show the same samples. Select a time range, filter by name, or
   focus on, merge or drop a function, and every view follows.</p>
   <div class="views">
+    <figure class="wide">
+      <img loading="lazy" src="images/stack-markers.png" width="1280" height="800"
+           alt="A stack chart of the main thread, with the phases that the program marked above it, under a timeline of three threads.">
+      <figcaption><h3>Stack chart and timeline</h3>
+      <p>What each thread was doing over time, with garbage collections and the
+      phases that the program marked.</p></figcaption>
+    </figure>
     <figure>
       <img loading="lazy" src="images/start.png" width="1280" height="800"
            alt="Call tree with total and self samples, and a sidebar with the categories of the selected function.">
@@ -66,16 +79,52 @@
 
   <h2>In the terminal</h2>
   <p><code>profv tui FILE</code> has the same views, from the keyboard or the
-  mouse. <kbd>?</kbd> shows a menu of what you can do, as Emacs’s transient
-  menus do.</p>
+  mouse. <kbd>?</kbd> shows a menu of all you can do, with the keys for each,
+  so there is nothing to remember.</p>
   <div class="shots">
-<pre class="term" aria-label="The call tree of the demo profile in the terminal, under a timeline of its threads.">
+    <figure class="player">
+<pre class="term" id="tui-tour" aria-label="A tour in the terminal: moving in the call tree, selecting a time range in the timeline, then the flame graph, zooming into a frame, the stack chart and the menu of commands.">
 <!-- tui.html -->
 </pre>
+      <button type="button" id="tui-pause">Pause</button>
+    </figure>
+    <figure>
+<pre class="term" aria-label="A flame graph of the main thread in the terminal.">
+<!-- tui-flame.html -->
+</pre>
+      <figcaption><h3>Flame graph</h3>
+      <p>In the terminal too, with zoom and the call tree’s selection.</p></figcaption>
+    </figure>
+    <figure>
 <pre class="term" aria-label="The menu of commands in the terminal.">
 <!-- tui-menu.html -->
 </pre>
+      <figcaption><h3>Menu</h3>
+      <p>What each key does, in the view you are in.</p></figcaption>
+    </figure>
   </div>
+<script type="application/json" id="tui-frames"><!-- tui-tour.json --></script>
+<script>
+  (() => {
+    const frames = JSON.parse(document.getElementById("tui-frames").textContent);
+    const screen = document.getElementById("tui-tour");
+    const button = document.getElementById("tui-pause");
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      button.remove();
+      return;
+    }
+    let i = 0, timer = null;
+    const show = () => {
+      screen.innerHTML = frames[i].html;
+      timer = setTimeout(() => { i = (i + 1) % frames.length; show(); }, frames[i].ms);
+    };
+    button.onclick = () => {
+      if (timer) { clearTimeout(timer); timer = null; button.textContent = "Play"; }
+      else { button.textContent = "Pause"; show(); }
+    };
+    show();
+  })();
+</script>
 
   <h2>In a script</h2>
   <p>Reports are text, like those of perf, or JSON with <code>--json</code>,
