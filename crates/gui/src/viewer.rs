@@ -22,6 +22,7 @@ use model::markers::Markers;
 use model::state::{Selection, State};
 use model::text::{brief_length, count_text};
 use model::treeview::{Snapshot, TreeView};
+use model::view::Only;
 use model::{FuncId, Profile};
 
 const SPLITTER: f32 = 5.0;
@@ -335,6 +336,20 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Change the stacks shown with `change`, keeping what is expanded and
+    /// where graphs are.
+    pub fn with_view_change<T>(&mut self, change: impl FnOnce(&mut State) -> T) -> T {
+        self.refresh();
+        let kept = self.kept.take().unwrap_or_else(|| self.tree.snapshot());
+        let flame = self.graphs.flame.position(&self.state);
+        let result = change(&mut self.state);
+        self.tree.restore(&self.state, &kept);
+        self.kept = Some(kept);
+        self.restore_graphs(&flame);
+        self.changed_selection();
+        result
+    }
+
     fn transform(&mut self, command: Command) {
         let Some((func, path, inverted)) = self.target() else { return };
         let transform = match self.state.transform_for(command, func, &path, inverted) {
@@ -456,6 +471,11 @@ impl Viewer {
                 let filter = if self.tab.of_markers() { &self.marker_filter } else { &self.filter };
                 window.focus(&filter.read(cx).focus.clone(), cx);
                 return filter.update(cx, |filter, cx| filter.select_all(cx));
+            }
+            Command::CycleOnly => {
+                let message = self.with_view_change(|state| state.cycle_only());
+                self.message = Some(message);
+                return;
             }
             Command::UndoTransform => {
                 return match self.history.len() {
@@ -1006,6 +1026,18 @@ impl Viewer {
                     cx.listener(|this, _, window, cx| this.run(Command::ChartMarkers, window, cx)),
                 ))
             })
+            .when(!markers && self.state.profile.mixes_code(), |this| {
+                this.children(Only::ALL.map(|only| {
+                    let name = only.name(&self.state.profile).to_owned();
+                    let chosen = self.state.only() == only;
+                    radio(only as usize, name, chosen, theme).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.with_view_change(|state| state.set_only(only));
+                            cx.notify();
+                        },
+                    ))
+                }))
+            })
             .children(only.map(|only| div().px(px(11.0)).text_color(theme.dim_text).child(only)))
             .child(div().flex_1())
             .child(if markers { "Filter Markers:" } else { "Filter stacks:" })
@@ -1129,6 +1161,29 @@ fn checkbox(
                 .border_color(theme.arrow)
                 .text_size(px(10.0))
                 .when(checked, |this| this.bg(theme.chosen).text_color(gpui::white()).child("✓")),
+        )
+        .child(text)
+}
+
+/// One of some choices, of which one is `chosen`.
+fn radio(id: usize, text: String, chosen: bool, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    let dot = div().size(px(5.0)).rounded_full().bg(gpui::white());
+    div()
+        .id(("only", id))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .pl(px(11.0))
+        .child(
+            div()
+                .size(px(13.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(theme.arrow)
+                .when(chosen, |this| this.bg(theme.chosen).border_color(theme.chosen).child(dot)),
         )
         .child(text)
 }

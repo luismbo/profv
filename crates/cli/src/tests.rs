@@ -32,6 +32,10 @@ impl File {
         serde_json::from_str(&self.run(&format!("{command} --json")).unwrap()).unwrap()
     }
 
+    fn contents(&self) -> String {
+        std::fs::read_to_string(&self.0).unwrap()
+    }
+
     fn error(&self, command: &str) -> String {
         format!("{:#}", self.run(command).unwrap_err())
     }
@@ -339,4 +343,15 @@ fn asm() {
     assert_eq!(json["function"]["total"], 4.0);
     assert_eq!(json["problem"], "Its binary is unknown");
     assert!(profile.error("asm nothing").contains("nothing"));
+}
+
+#[test]
+fn only_code_or_native() {
+    let file = File::new(&eprof().contents().replace(r#"("g")"#, r#"("g" :kind :foreign)"#));
+    let code = file.run("report --only code").unwrap();
+    assert!(code.starts_with("5 samples, all 3 threads, Lisp only\n"), "{code}");
+    assert!(code.contains("         3  60.0%           5 100.0%  main\n"), "{code}");
+    let native = file.run("report --only native").unwrap();
+    assert!(native.starts_with("3 of 5 samples, all 3 threads, Native only\n"), "{native}");
+    assert!(native.contains("         3 100.0%           3 100.0%  g\n"), "{native}");
 }

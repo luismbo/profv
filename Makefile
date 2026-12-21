@@ -28,7 +28,7 @@ site:
 	cd demo && ../target/debug/profv callers firefox.json.gz -t $(THREAD) $(CALLERS) \
 		> ../_shots/callers.txt
 	cp _shots/stack-markers.png _shots/start.png _shots/flame.png _shots/functions.png \
-		_shots/markers.png _site/images
+		_shots/markers.png _shots/code.png _site/images
 	ffmpeg -v error -y -f concat -i _shots/tour/frames.txt \
 		-vf "fps=20,scale=1280:-2:flags=lanczos" -c:v libx264 -crf 22 \
 		-preset slow -pix_fmt yuv420p -movflags +faststart _site/images/tour.mp4

@@ -267,9 +267,17 @@ pinned, and code that uses it stays in the `gui` crate.
 
    Compared with the Firefox Profiler on a profile of Firefox itself, done:
    its categories, threads named by the site of their pages, and paths of
-   Mozilla's sources (`git:`, `hg:`, `s3:`, `cargo:`) as those of files.
-   Not yet: a filter to show only JavaScript or only native code (frames
-   of JIT-compiled code are addresses until then), Firefox's own format,
+   Mozilla's sources (`git:`, `hg:`, `s3:`, `cargo:`) as those of files,
+   and its filter of frames (`view::Only`): all of them, only the
+   program's own code, or only the native code that runs it, which takes
+   out the others as if merged. Own code is that of the `Code` kind, with
+   the foreign functions that the Firefox Profiler shows with JavaScript
+   (those relevant for it, such as the DOM's); native code is the rest,
+   without what a JIT compiler made, which has neither name nor library.
+   It is for any profile that mixes the two kinds, named by the profile's
+   `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
+   `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
+   Not yet: Firefox's own format,
    naming code with a symbol server, screenshots, counters of memory and
    CPU, network and IPC tracks, threads grouped by process, allocations,
    and transforms by category, own samples or markers.

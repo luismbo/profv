@@ -594,6 +594,11 @@ impl App {
                 }
             }
             Command::SelectThread => self.pick_thread(),
+            Command::CycleOnly => {
+                let shown = self.shown();
+                self.message = self.state.cycle_only();
+                self.update(&shown);
+            }
             Command::UndoTransform => match self.state.transforms().len() {
                 0 if self.timeline.back() => {}
                 0 => self.message = "There are no transforms to undo".into(),

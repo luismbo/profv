@@ -143,6 +143,9 @@ pub struct Func {
     pub line: Option<u32>,
     /// The binary that its code is in, in the profile's `libraries`.
     pub library: Option<u32>,
+    /// Whether it is foreign code that shows with the program's own when
+    /// only that is shown, as the functions of the DOM that JavaScript calls.
+    pub with_code: bool,
 }
 
 /// A binary that code ran from.
@@ -311,6 +314,8 @@ pub struct Profile {
     pub categories: Vec<Category>,
     /// What groups of functions are, such as "library".
     pub group_label: String,
+    /// What the program's own code is, such as "JavaScript", if it is known.
+    pub code_label: Option<String>,
     /// What else there is to say about reading the file.
     pub warnings: Vec<String>,
     /// If it compares two profiles, the thread whose old samples weigh less
@@ -398,6 +403,18 @@ impl Profile {
     pub fn busy(&self, thread: &Thread) -> f64 {
         let busy = |&i: &usize| !self.is_idle(thread.stacks[i]);
         (0..thread.stacks.len()).filter(busy).map(|i| thread.weight(i)).sum()
+    }
+
+    /// Whether some functions are of the program's code and some foreign,
+    /// which views can show apart: see `view::Only`.
+    pub fn mixes_code(&self) -> bool {
+        self.funcs.iter().any(|f| f.kind == Kind::Code)
+            && self.funcs.iter().any(|f| f.kind == Kind::Foreign)
+    }
+
+    /// What the program's own code is, as "JavaScript", or else "Code".
+    pub fn code_name(&self) -> &str {
+        self.code_label.as_deref().unwrap_or("Code")
     }
 
     /// What tells function `id` from others of the same name.

@@ -3,8 +3,10 @@ use crate::layout::{Chart, Span, activity, activity_layers, pauses};
 use crate::state::{Selection, State};
 use crate::text::{brief_length, brief_time, round_times};
 use crate::tree::CallTree;
-use crate::view::{Transform, View, ViewOptions, match_ranges};
-use crate::{Frame, Func, FuncId, Marker, MarkerKind, Mode, Profile, Thread, stats, synthetic};
+use crate::view::{Only, Transform, View, ViewOptions, match_ranges};
+use crate::{
+    Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, Thread, stats, synthetic,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -482,4 +484,36 @@ fn columns_have_the_box_in_their_middle() {
             assert_eq!(found.map(|&(_, i)| &chart.rows[row][i]), chart.at(row, middle));
         }
     }
+}
+
+#[test]
+fn only_code_or_native() {
+    // a and b are native, c and d code, and e native code shown with it. f
+    // is code that a JIT compiler made.
+    let mut p = letters(&[&["abc", "abcd", "abe", "ab", "acfb"]]);
+    for (letter, kind) in [('a', Kind::Foreign), ('b', Kind::Foreign), ('e', Kind::Foreign)] {
+        p.funcs[f(letter) as usize].kind = kind;
+    }
+    p.funcs[f('e') as usize].with_code = true;
+    p.funcs[f('f') as usize] =
+        Func { name: "0x7f00".into(), kind: Kind::Unknown, ..Func::default() };
+    assert!(p.mixes_code());
+    let shown = |only: Only| {
+        let view = View::new(&p, &ViewOptions { only, ..ViewOptions::default() });
+        let name = |f: u32| p.funcs[f as usize].name.clone();
+        let stacks = p.threads[0].stacks.iter().map(|&s| view.node(s));
+        stacks
+            .map(|n| n.map_or("-".into(), |n| view.nodes.items(n).into_iter().map(name).collect()))
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(shown(Only::All), ["abc", "abcd", "abe", "ab", "ac0x7f00b"]);
+    assert_eq!(shown(Only::Code), ["c", "cd", "e", "-", "c"]);
+    assert_eq!(shown(Only::Native), ["ab", "ab", "abe", "ab", "ab"]);
+    let mut state = State::new(p.clone(), Selection::all(&p), ViewOptions::default());
+    assert_eq!(state.cycle_only(), "Showing only Code");
+    assert!(state.summary().ends_with(", Code only"), "{}", state.summary());
+    assert_eq!(state.tree.weight, 4.0);
+    assert_eq!(state.cycle_only(), "Showing only Native");
+    assert_eq!(state.cycle_only(), "Showing all frames");
+    assert_eq!(state.only(), Only::All);
 }

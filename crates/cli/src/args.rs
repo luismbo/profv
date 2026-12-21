@@ -87,6 +87,13 @@ pub struct Samples {
     pub idle: bool,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum OnlyArg {
+    #[value(alias = "js", alias = "javascript")]
+    Code,
+    Native,
+}
+
 /// Options that rewrite stacks, applied in the order given.
 #[derive(Args)]
 pub struct Stacks {
@@ -94,6 +101,10 @@ pub struct Stacks {
     /// after the transforms
     #[arg(short, long, value_name = "TEXT,...", help_heading = "Samples")]
     pub filter: Option<String>,
+    /// Show only the program's own code (such as JavaScript in Firefox's
+    /// profiles), or only the native code that runs it
+    #[arg(long, value_name = "CODE", help_heading = "Samples")]
+    pub only: Option<OnlyArg>,
     /// Show only what the function calls
     #[arg(long, value_name = "FUNCTION", help_heading = "Transforms, applied in order")]
     pub focus: Vec<String>,

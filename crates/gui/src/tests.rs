@@ -14,7 +14,7 @@ use gpui::{
 use gpui_renderer_wgpu::CosmicTextSystem;
 use model::state::{Selection, State};
 use model::view::ViewOptions;
-use model::{Frame, Func, Marker, MarkerKind, NodeId, Profile, Thread};
+use model::{Frame, Func, Kind, Marker, MarkerKind, NodeId, Profile, Thread};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -904,6 +904,12 @@ fn pictures() {
     s.picture(&directory.join("stack-markers.png"));
     s.keys("6 down down");
     s.picture(&directory.join("marker-sidebar.png"));
+    if s.read(|v| v.state.profile.mixes_code()) {
+        // Only the program's own code, such as JavaScript.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        s.keys("J 2");
+        s.picture(&directory.join("code.png"));
+    }
 }
 
 /// Pictures of a tour of `profile` in `directory`, with a list of them and
@@ -1023,4 +1029,23 @@ fn source() {
     assert!(s.read(|v| v.source.as_ref().is_some_and(|source| source.showing_assembly)));
     s.keys("a");
     assert!(s.read(|v| v.source.as_ref().is_some_and(|source| !source.showing_assembly)));
+}
+
+#[test]
+fn only_code_or_native() {
+    let mut p = profile();
+    for (func, kind) in p.funcs.iter_mut().zip("fcfcf".chars()) {
+        func.kind = if kind == 'c' { Kind::Code } else { Kind::Foreign };
+    }
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    s.keys("J");
+    assert_eq!(s.message(), "Showing only Code");
+    let names: Vec<String> = s.rows().iter().map(|row| row.replace('*', "")).collect();
+    assert_eq!(names, ["b 4", "d 2"]);
+    s.keys("J");
+    assert_eq!(s.message(), "Showing only Native");
+    s.keys("J");
+    assert_eq!(s.message(), "Showing all frames");
+    s.keys("*");
+    assert_eq!(s.rows().len(), 5);
 }

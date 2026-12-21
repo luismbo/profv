@@ -179,6 +179,8 @@ struct FuncTable {
     name: Vec<i64>,
     #[serde(rename = "isJS")]
     is_js: Column<bool>,
+    #[serde(rename = "relevantForJS")]
+    relevant_for_js: Column<bool>,
     resource: Column<i64>,
     source: Column<i64>,
     file_name: Column<i64>,
@@ -266,6 +268,14 @@ struct Mapper<'a> {
     categories: Vec<Option<CategoryId>>,
 }
 
+/// Whether the Firefox Profiler shows `func` with JavaScript, though it isn't.
+fn is_relevant(funcs: &FuncTable, func: usize) -> bool {
+    match &funcs.flags {
+        Some(_) => at(&funcs.flags, func).is_some_and(|flags| flags & 2 != 0),
+        None => at(&funcs.relevant_for_js, func).unwrap_or(false),
+    }
+}
+
 fn is_script(funcs: &FuncTable, func: usize) -> bool {
     match &funcs.flags {
         Some(_) => at(&funcs.flags, func).is_some_and(|flags| flags & 1 != 0),
@@ -330,6 +340,7 @@ impl<'a> Mapper<'a> {
             file: string(self.strings, file).filter(|f| !f.is_empty()).map(source_path),
             line: line.and_then(|line| u32::try_from(line).ok()),
             library: None,
+            with_code: !is_script(funcs, index) && is_relevant(funcs, index),
         });
         self.funcs[index] = Some(func);
         Ok(func)
@@ -760,6 +771,11 @@ fn convert(root: &Root) -> Result<Profile> {
     profile.interval = meta.interval.filter(|&interval| interval > 0.0);
     profile.start_time = meta.start_time.filter(|&start| start > 0.0).map(|start| start + base);
     profile.group_label = if by_eprof { "group" } else { "resource" }.into();
+    profile.code_label = if by_eprof {
+        Some("Lisp".into())
+    } else {
+        context.has_scripts.then(|| "JavaScript".into())
+    };
     if let Some(version) = meta.preprocessed_profile_version.filter(|&version| version > VERSION) {
         let warning =
             format!("version {version} of the format is newer than {VERSION}, the last known");
@@ -926,6 +942,18 @@ mod tests {
         let idle = read_ok(&idle);
         assert_eq!(idle.threads[0].total(), 3.0);
         assert_eq!(idle.busy(&idle.threads[0]), 1.0);
+    }
+
+    #[test]
+    fn code_and_native() {
+        assert_eq!(read_ok(NEW).code_label.as_deref(), Some("JavaScript"));
+        let with_code = |profile: &Profile| -> Vec<bool> {
+            profile.funcs.iter().map(|f| f.with_code).collect()
+        };
+        assert_eq!(with_code(&read_ok(NEW)), [false, false, false]);
+        // Native code that the Firefox Profiler shows with JavaScript.
+        let relevant = NEW.replace(r#""flags": [0, 28, 29]"#, r#""flags": [0, 30, 29]"#);
+        assert_eq!(with_code(&read_ok(&relevant)), [false, true, false]);
     }
 
     #[test]

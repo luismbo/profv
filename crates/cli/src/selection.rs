@@ -1,10 +1,10 @@
 //! Which samples and stacks the options choose.
 
-use crate::args::{Input, Samples, Stacks};
+use crate::args::{Input, OnlyArg, Samples, Stacks};
 use anyhow::{Context, Result, bail};
 use clap::ArgMatches;
 use model::state::{Selection, State};
-use model::view::{Transform, ViewOptions};
+use model::view::{Only, Transform, ViewOptions};
 use model::{FuncId, Profile};
 use std::ops::Range;
 
@@ -196,6 +196,11 @@ pub fn shown_or_compared(
     let mut labels = profile.labels();
     let selection = select(&profile, samples)?;
     let transforms = transforms(&mut profile, &mut labels, stacks, matches)?;
-    let options = ViewOptions { transforms, filter: stacks.filter.clone() };
+    let only = match stacks.only {
+        None => Only::All,
+        Some(OnlyArg::Code) => Only::Code,
+        Some(OnlyArg::Native) => Only::Native,
+    };
+    let options = ViewOptions { transforms, filter: stacks.filter.clone(), only };
     Ok(State::new(profile, selection, options))
 }

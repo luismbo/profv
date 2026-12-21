@@ -373,6 +373,7 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                                             file,
                                             line: start,
                                             library: binary,
+                                            with_code: false,
                                         };
                                         let func = builder.func(func);
                                         let line = (number != 0).then_some(number as u32);

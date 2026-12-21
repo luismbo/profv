@@ -128,6 +128,7 @@ fn parse(path: &Path, data: &[Value]) -> Result<Profile> {
             file: file.map(|file| directory.join(file).to_string_lossy().into_owned()),
             line: property(properties, "line").natural().map(|line| line as u32),
             library: None,
+            with_code: false,
         });
         funcs.push(builder.profile.funcs.len() as u32 - 1);
     }
@@ -214,6 +215,7 @@ fn parse(path: &Path, data: &[Value]) -> Result<Profile> {
     profile.interval = property(data, "interval").number().filter(|&i| i > 0.0);
     profile.start_time = property(data, "start-time").number().map(|time| time + origin);
     profile.group_label = text(property(data, "group-label")).unwrap_or_else(|| "group".to_owned());
+    profile.code_label = Some("Lisp".into());
     let mut profile = builder.finish()?;
     if timed {
         if start.is_some() {

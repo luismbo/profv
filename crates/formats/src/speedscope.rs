@@ -114,6 +114,7 @@ pub fn read(text: &str) -> Result<Option<Profile>> {
             file: shared.file.clone(),
             line: None,
             library: None,
+            with_code: false,
         };
         let func = builder.func(func);
         if let Some(line) = shared.line {

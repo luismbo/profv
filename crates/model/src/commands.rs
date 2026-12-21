@@ -36,6 +36,8 @@ pub enum Command {
     Export,
     SideGraphs,
     Filter,
+    /// Show all frames, then the program's code only, then native code only.
+    CycleOnly,
     Search,
     NextMatch,
     PreviousMatch,
@@ -145,6 +147,7 @@ pub const MAIN_MENU: &[Group] = &[
         place: Place::Anywhere,
         items: &[
             item(&["/"], "filter...", Command::Filter),
+            item(&["J"], "all, own code or native", Command::CycleOnly),
             item(&["s"], "search...", Command::Search),
             item(&["T"], "thread...", Command::SelectThread),
             item(&["x"], "transform...", Command::TransformMenu),

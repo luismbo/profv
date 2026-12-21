@@ -4,7 +4,7 @@
 //! samples. Each stack is rewritten once, however many samples it has.
 
 use crate::tree::Callees;
-use crate::{CategoryId, FuncId, NodeId, PathTable, Profile, StackId};
+use crate::{CategoryId, FuncId, Kind, NodeId, PathTable, Profile, StackId};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -83,11 +83,53 @@ impl Transform {
     }
 }
 
+/// Which frames to show, of profiles with the program's own code and the
+/// foreign code that runs it, as the Firefox Profiler's JavaScript and
+/// native code. The others are taken out of stacks, as if merged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Only {
+    #[default]
+    All,
+    /// The program's own, and the foreign functions that show with it.
+    Code,
+    /// What isn't the program's own, nor code that a JIT compiler made,
+    /// which has no name nor library.
+    Native,
+}
+
+impl Only {
+    pub const ALL: [Only; 3] = [Only::All, Only::Code, Only::Native];
+
+    /// Whether to show `func`.
+    pub fn keeps(self, profile: &Profile, func: FuncId) -> bool {
+        let func = &profile.funcs[func as usize];
+        match self {
+            Only::All => true,
+            Only::Code => func.kind == Kind::Code || func.kind == Kind::Group || func.with_code,
+            Only::Native => {
+                let jitted = func.group.is_none() && func.name.starts_with("0x");
+                func.kind != Kind::Code && !jitted
+            }
+        }
+    }
+
+    /// Its name, in `profile`.
+    pub fn name(self, profile: &Profile) -> &str {
+        match self {
+            Only::All => "All frames",
+            Only::Code => profile.code_name(),
+            Only::Native => "Native",
+        }
+    }
+}
+
 /// What to do to the stacks of a profile.
 #[derive(Debug, Clone, Default)]
 pub struct ViewOptions {
     /// In the order to apply them.
     pub transforms: Vec<Transform>,
+    /// Applied after the transforms.
+    pub only: Only,
     /// Show only samples with a function that matches: see `matches`.
     pub filter: Option<String>,
 }
@@ -147,12 +189,14 @@ fn used_stacks(profile: &Profile) -> Vec<bool> {
 
 impl View {
     pub fn new(profile: &Profile, options: &ViewOptions) -> Self {
-        let (nodes, categories, of_stack) =
-            if options.transforms.is_empty() && options.filter.is_none() {
-                Self::plain(profile)
-            } else {
-                Self::rewritten(profile, options)
-            };
+        let (nodes, categories, of_stack) = if options.transforms.is_empty()
+            && options.filter.is_none()
+            && options.only == Only::All
+        {
+            Self::plain(profile)
+        } else {
+            Self::rewritten(profile, options)
+        };
         let callees = Arc::new(Callees::new(&nodes));
         View { nodes, categories, of_stack, callees, func_categories: OnceLock::new() }
     }
@@ -210,10 +254,17 @@ impl View {
                 }
             };
             let funcs = frames.iter().map(|&f| profile.frames[f as usize].func).collect();
-            let stack = options
+            let mut stack = options
                 .transforms
                 .iter()
                 .try_fold(funcs, |stack, transform| transform.apply(profile, stack))?;
+            if options.only != Only::All {
+                stack.retain(|&func| options.only.keeps(profile, func));
+                // Nothing of it is shown.
+                if stack.is_empty() {
+                    return None;
+                }
+            }
             if matching.as_ref().is_some_and(|m| !stack.iter().any(|&f| m[f as usize])) {
                 return None;
             }

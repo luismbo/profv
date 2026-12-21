@@ -4,7 +4,7 @@
 use crate::commands::Command;
 use crate::text::{time_text, unit_name, weight_text};
 use crate::tree::CallTree;
-use crate::view::{Transform, View, ViewOptions};
+use crate::view::{Only, Transform, View, ViewOptions};
 use crate::{FuncId, NodeId, Profile};
 use std::ops::Range;
 
@@ -88,6 +88,31 @@ impl State {
     pub fn set_filter(&mut self, filter: Option<String>) {
         self.options.filter = filter;
         self.rewrite();
+    }
+
+    /// Which frames are shown: see `Only`.
+    pub fn only(&self) -> Only {
+        self.options.only
+    }
+
+    /// Show what `CycleOnly` shows next, and say what it is.
+    pub fn cycle_only(&mut self) -> String {
+        if !self.profile.mixes_code() {
+            return "The profile doesn't tell its own code from native code".into();
+        }
+        let next = Only::ALL.iter().position(|&only| only == self.options.only).unwrap() + 1;
+        self.set_only(Only::ALL[next % Only::ALL.len()]);
+        match self.options.only {
+            Only::All => "Showing all frames".into(),
+            only => format!("Showing only {}", only.name(&self.profile)),
+        }
+    }
+
+    pub fn set_only(&mut self, only: Only) {
+        if only != self.options.only {
+            self.options.only = only;
+            self.rewrite();
+        }
     }
 
     pub fn push_transform(&mut self, transform: Transform) {
@@ -236,6 +261,9 @@ impl State {
         text.push_str(&format!(", {}", self.selection.text(profile)));
         if self.tree.is_comparison() {
             text.push_str(", before to after");
+        }
+        if self.options.only != Only::All {
+            text.push_str(&format!(", {} only", self.options.only.name(profile)));
         }
         text
     }
