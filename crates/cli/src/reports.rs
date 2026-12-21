@@ -41,13 +41,14 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
                 Input { file: options.file.clone(), event: options.event.clone(), json: false };
             let compared =
                 options.new.as_ref().map(|new| Input { file: new.clone(), ..input.clone() });
-            tui::run(shown_or_compared(
+            let shown = shown_or_compared(
                 &input,
                 compared.as_ref(),
                 &options.samples,
                 &options.stacks,
                 matches,
-            )?)?;
+            )?;
+            tui::run(shown, source_roots(&input.file, &[]))?;
             Ok(String::new())
         }
         Command::Gui(options) => {
@@ -551,23 +552,13 @@ fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
     Ok(out)
 }
 
-/// Where the source file `name` is, as a profile at `profile` names it.
-fn find_source(
-    name: &str,
+/// Where to look for source files: next to the profile, then in `roots`.
+pub fn source_roots(
     profile: &std::path::Path,
     roots: &[std::path::PathBuf],
-) -> Option<std::path::PathBuf> {
-    let name = name.strip_prefix("file://").unwrap_or(name);
-    let path = std::path::Path::new(name);
-    let mut places = vec![path.to_path_buf()];
-    // Relative to them, or else by its name alone.
-    let relative = path.strip_prefix("/").unwrap_or(path);
+) -> Vec<std::path::PathBuf> {
     let folder = profile.parent().filter(|folder| !folder.as_os_str().is_empty());
-    for root in folder.into_iter().chain(roots.iter().map(|root| root.as_path())) {
-        places.push(root.join(relative));
-        places.extend(path.file_name().map(|name| root.join(name)));
-    }
-    places.into_iter().find(|place| place.is_file())
+    folder.map(|folder| folder.to_path_buf()).into_iter().chain(roots.iter().cloned()).collect()
 }
 
 fn source(options: &Source, matches: &ArgMatches) -> Result<String> {
@@ -579,8 +570,8 @@ fn source(options: &Source, matches: &ArgMatches) -> Result<String> {
         bail!("{name:?} is not in the samples shown");
     }
     let file = shown.profile.funcs[func as usize].file.clone();
-    let found =
-        file.as_deref().and_then(|file| find_source(file, &options.input.file, &options.root));
+    let roots = source_roots(&options.input.file, &options.root);
+    let found = file.as_deref().and_then(|file| model::source::find_file(file, &roots));
     let text = found.as_ref().and_then(|path| std::fs::read_to_string(path).ok());
     let source: Vec<&str> = text.as_deref().map(|text| text.lines().collect()).unwrap_or_default();
     let weight = |weight: f64| {

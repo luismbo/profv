@@ -253,8 +253,9 @@ impl Viewer {
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.select_row(index, window, cx);
+                    // As in the Firefox Profiler.
                     if e.click_count == 2 {
-                        this.run(Command::Toggle, window, cx);
+                        this.run(Command::ViewSource, window, cx);
                     }
                 }),
             )

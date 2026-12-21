@@ -156,6 +156,9 @@ pub struct Viewer {
     font: SharedString,
     /// What the file is called.
     title: SharedString,
+    pub source: Option<crate::source::SourceBox>,
+    /// Where to look for source files, besides where the profile says.
+    pub roots: Vec<std::path::PathBuf>,
 }
 
 /// Threads to show at first: the first that did something.
@@ -235,6 +238,8 @@ impl Viewer {
             timeline_height: None,
             font: font_name(cx),
             title: title.into(),
+            source: None,
+            roots: Vec::new(),
         }
     }
 
@@ -454,6 +459,7 @@ impl Viewer {
                     count => self.undo_transforms(count - 1),
                 };
             }
+            Command::ViewSource => return self.toggle_source(),
             Command::CopyName => {
                 if let Some((func, ..)) = self.target() {
                     let name = self.state.profile.funcs[func as usize].name.clone();
@@ -1262,7 +1268,8 @@ impl Render for Viewer {
                                 Tab::FlameGraph | Tab::StackChart => self.render_graph(theme, cx),
                                 Tab::MarkerChart => self.render_marker_chart(theme, cx),
                                 Tab::MarkerTable => self.render_marker_table(theme, window, cx),
-                            }),
+                            })
+                            .children(self.render_source(theme, window, cx)),
                     )
                     .children(self.render_sidebar(theme, cx)),
             )

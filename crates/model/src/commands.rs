@@ -31,6 +31,7 @@ pub enum Command {
     Describe,
     CopyName,
     ViewSource,
+    EditLine,
     Export,
     SideGraphs,
     Filter,
@@ -90,6 +91,7 @@ pub enum Place {
     MarkerChart,
     MarkerTable,
     Timeline,
+    Source,
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +212,14 @@ pub const MAIN_MENU: &[Group] = &[
         ],
     },
     Group {
+        title: "Source",
+        place: Place::Source,
+        items: &[
+            item(&["RET", "SPC"], "edit at this line", Command::EditLine),
+            item(&["u", "l"], "go back", Command::Back),
+        ],
+    },
+    Group {
         title: "Stack chart",
         place: Place::StackChart,
         items: &[
@@ -324,6 +334,7 @@ mod tests {
             Place::MarkerChart,
             Place::MarkerTable,
             Place::Timeline,
+            Place::Source,
         ] {
             let groups = MAIN_MENU.iter().chain(TRANSFORM_MENU);
             let mut keys: Vec<_> = groups

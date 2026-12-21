@@ -203,8 +203,11 @@ pinned, and code that uses it stays in the `gui` crate.
    samples, and some lines around them (`-C`); recursion counts once. The
    file is looked for as named, next to the profile, then in each `--root`.
    `--addresses` lists samples by address of code instead, for formats that
-   record them (perf, Firefox). Still to do: a source view in the TUI and
-   GUI, and disassembly.
+   record them (perf, Firefox). In the TUI, `v` shows the same as a view, at
+   the busiest line, and RET opens the editor at the line selected. In the
+   GUI, `v` or a double click on a function opens it below the call tree or
+   function list, as the Firefox Profiler does. Source files are also looked
+   for next to the profile. Still to do: disassembly.
 
 ## Risks
 

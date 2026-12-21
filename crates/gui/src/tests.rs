@@ -832,6 +832,19 @@ fn pictures() {
         return;
     }
     let read = || read(&file);
+    if let Some(name) = std::env::var_os("SOURCE_FUNCTION") {
+        let mut s = Screen::new(read(), 1280.0, 800.0, true);
+        let viewer = s.viewer.clone();
+        s.update(|_, cx| {
+            viewer.update(cx, |v, _| {
+                let labels = &v.state.labels;
+                let func = labels.iter().position(|label| *label == *name.to_string_lossy());
+                v.show_source(func.expect("SOURCE_FUNCTION is a function") as u32);
+            })
+        });
+        s.picture(&directory.join("source.png"));
+        return;
+    }
     let mut s = Screen::new(read(), 1280.0, 800.0, true);
     s.picture(&directory.join("start.png"));
     s.drag(s.in_track(0, 0.35), s.in_track(0, 0.6));
@@ -894,4 +907,46 @@ fn comparisons() {
     assert!(s.read(|v| v.message.clone()).unwrap().contains("graphs can't"));
     assert_eq!(crate::tree::percent_text(-12.5), "-12%");
     assert_eq!(crate::tree::percent_text(-0.5), "-0.5%");
+}
+
+#[test]
+fn source() {
+    let folder = std::env::temp_dir().join(format!("prof-gui-source-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.c"), "void a() {\n  b();\n}\n").unwrap();
+    let mut p = profile();
+    p.funcs[0].file = Some(folder.join("a.c").to_string_lossy().into_owned());
+    p.frames[0].line = Some(2);
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    let source = |s: &Screen| {
+        s.read(|v| {
+            v.source.as_ref().map(|source| {
+                let rows = source.listing.rows.iter();
+                let rows = rows.map(|row| (row.line.unwrap(), row.weights.total, row.text.clone()));
+                (source.selected, rows.collect::<Vec<_>>())
+            })
+        })
+    };
+    // At its busiest line.
+    s.keys("v");
+    let lines =
+        vec![(1, 0.0, "void a() {".into()), (2, 8.0, "  b();".into()), (3, 0.0, "}".into())];
+    assert_eq!(source(&s), Some((1, lines)));
+    s.keys("v");
+    assert_eq!(source(&s), None);
+    // A double click opens it too, as in the Firefox Profiler.
+    let at = s.in_row(0);
+    s.click(at);
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    s.event(MouseDownEvent { position: at, button, modifiers, click_count: 2, first_mouse: false });
+    s.event(MouseUpEvent { position: at, button, modifiers, click_count: 2 });
+    assert_eq!(source(&s).unwrap().1[1].1, 8.0);
+    // It counts the samples shown.
+    s.keys("/ c enter");
+    assert_eq!(source(&s).unwrap().1[1].1, 1.0);
+    // Without its file, the lines that have samples.
+    std::fs::remove_dir_all(&folder).unwrap();
+    s.keys("v v");
+    assert_eq!(source(&s), Some((0, vec![(2, 1.0, String::new())])));
+    assert!(s.message().starts_with("Can't find "), "{}", s.message());
 }

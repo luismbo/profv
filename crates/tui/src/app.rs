@@ -3,7 +3,7 @@
 use crate::keys::typed;
 use crate::sandwich::Sandwich;
 use crate::system::Request;
-use crate::tables::{Callers, Choose, Picker};
+use crate::tables::{Callers, Choose, Picker, Source};
 use crate::timeline::Timeline;
 use model::commands::{self, Command, Group, MAIN_MENU, Place, TRANSFORM_MENU};
 use model::cursor::Cursor;
@@ -54,6 +54,11 @@ pub struct App {
     pub callers: Option<Callers>,
     /// The view to go back to from the callers.
     before_callers: Place,
+    pub source: Option<Source>,
+    /// The view to go back to from the source.
+    before_source: Place,
+    /// Where to look for source files, besides where the profile says.
+    pub roots: Vec<PathBuf>,
     /// Whether callers and callees are flame graphs.
     pub side_graphs: bool,
     pub stack: StackChart,
@@ -95,6 +100,9 @@ impl App {
             place: Place::CallTree,
             callers: None,
             before_callers: Place::CallTree,
+            source: None,
+            before_source: Place::CallTree,
+            roots: Vec::new(),
             side_graphs: false,
             stack: StackChart::new(),
             markers: Markers::new(&state),
@@ -128,6 +136,7 @@ impl App {
                 self.flame.selected.map(|node| self.state.view.func(node))
             }
             Place::Callers => self.callers.as_ref()?.selected(),
+            Place::Source => self.source.as_ref().map(|source| source.listing.func),
             Place::MarkerChart | Place::MarkerTable => None,
             _ => self.tree.selected().map(|row| row.func),
         }
@@ -136,6 +145,9 @@ impl App {
     /// The cursor of the view, and how many rows it has. Graphs and charts have
     /// their own.
     pub fn cursor(&mut self) -> (&mut Cursor, usize) {
+        if let (Place::Source, Some(source)) = (self.place, &mut self.source) {
+            return (&mut source.cursor, source.listing.rows.len());
+        }
         match (self.place, &mut self.callers) {
             (Place::FunctionList, _) => (&mut self.functions.cursor, self.functions.rows.len()),
             (Place::Callers, Some(callers)) => (&mut callers.cursor, callers.rows.len()),
@@ -407,6 +419,7 @@ impl App {
             }
             Command::Callers if self.place == Place::Callers => self.leave_callers(),
             Command::Callers | Command::ShowSelected => self.show_callers(),
+            Command::Back if self.place == Place::Source => self.leave_source(),
             Command::Back => {
                 let callers = self.callers.take();
                 let Some((func, history)) =
@@ -511,16 +524,39 @@ impl App {
                 };
                 self.request = Some(Request::Copy(text));
             }
+            Command::ViewSource if self.place == Place::Source => self.leave_source(),
             Command::ViewSource => {
                 let Some(func) = self.need_function() else { return };
-                let func = &self.state.profile.funcs[func as usize];
-                match &func.file {
-                    None => self.message = format!("The profile has no file for {}", func.name),
-                    Some(file) if !Path::new(file).is_file() => {
-                        self.message = format!("There is no file {file} here");
+                let source = Source::new(&self.state, func, &self.roots);
+                if source.listing.annotation.total == 0.0 {
+                    self.message = format!("{} has no samples here", self.state.label(func));
+                    return;
+                }
+                if let Some(problem) = &source.listing.problem {
+                    self.message = problem.clone();
+                }
+                self.source = Some(source);
+                self.before_source = self.place;
+                self.place = Place::Source;
+            }
+            Command::EditLine => {
+                let Some(source) = self.source.as_ref().filter(|_| self.place == Place::Source)
+                else {
+                    return;
+                };
+                match &source.listing.path {
+                    None => {
+                        let func = &self.state.profile.funcs[source.listing.func as usize];
+                        self.message = match &func.file {
+                            None => format!("The profile has no file for {}", func.name),
+                            Some(file) => format!("There is no file {file} here"),
+                        };
                     }
-                    Some(file) => {
-                        self.request = Some(Request::Edit { file: file.clone(), line: func.line });
+                    Some(path) => {
+                        let row = source.listing.rows.get(source.cursor.selected);
+                        let file = path.to_string_lossy().into_owned();
+                        self.request =
+                            Some(Request::Edit { file, line: row.and_then(|row| row.line) });
                     }
                 }
             }
@@ -663,6 +699,7 @@ impl App {
                 self.timeline.open = false;
             }
             Command::Quit if self.place == Place::Callers => self.leave_callers(),
+            Command::Quit if self.place == Place::Source => self.leave_source(),
             Command::Quit => self.quit = true,
         }
     }
@@ -731,7 +768,7 @@ impl App {
                     self.functions.select(Some(func));
                 }
             }
-            Place::Callers | Place::MarkerChart | Place::MarkerTable => {}
+            Place::Callers | Place::Source | Place::MarkerChart | Place::MarkerTable => {}
             _ if self.tree.is_inverted() => self.tree.select_path(&self.state, &[func]),
             _ => self.tree.select_path(&self.state, &path),
         }
@@ -797,6 +834,14 @@ impl App {
             self.message = "There is no function here".into();
         }
         func
+    }
+
+    fn leave_source(&mut self) {
+        let func = self.source.take().map(|source| source.listing.func);
+        self.place = self.before_source;
+        if self.place == Place::FunctionList {
+            self.functions.select(func);
+        }
     }
 
     fn leave_callers(&mut self) {
@@ -995,6 +1040,9 @@ impl App {
         }
         if self.place == Place::StackChart {
             self.update_stack_chart();
+        }
+        if let Some(source) = &mut self.source {
+            source.update(&self.state, &self.roots);
         }
         if let Some(callers) = self.callers.take() {
             let func = callers.func;

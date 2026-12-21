@@ -80,6 +80,7 @@ impl App {
             Place::MarkerChart => "Marker chart",
             Place::MarkerTable => "Markers",
             Place::Callers => "Callers and callees",
+            Place::Source => "Source",
             _ if self.tree.is_inverted() => "Inverted call tree",
             _ => "Call tree",
         };
@@ -99,6 +100,21 @@ impl App {
                 let selection = self.state.selection().text(&self.state.profile);
                 format!(" {name}: {count}, {selection}")
             }
+            Place::Source => {
+                let listing = &self.source.as_ref().expect("the view has a function").listing;
+                let func = &self.state.profile.funcs[listing.func as usize];
+                let file = match &listing.path {
+                    Some(path) => path.display().to_string(),
+                    None => func.file.clone().unwrap_or_else(|| "no file".into()),
+                };
+                let weight = self.state.weight_text(listing.annotation.total);
+                let percent = self.state.percent(listing.annotation.total);
+                format!(
+                    " Source of {} in {file}: {weight} ({percent:.1}%) of {}",
+                    self.state.label(listing.func),
+                    self.state.summary()
+                )
+            }
             _ => format!(" {name}: {}", self.state.summary()),
         };
         frame.render_widget(Paragraph::new(text).style(BAR.patch(BOLD)), title);
@@ -112,6 +128,7 @@ impl App {
             Place::MarkerChart => self.marker_lanes(width),
             Place::MarkerTable => self.marker_rows(),
             Place::Callers => self.caller_rows(),
+            Place::Source => self.source_rows(),
             _ => self.tree_rows(),
         };
         frame.render_widget(Paragraph::new(columns).style(BOLD), header);
@@ -579,6 +596,28 @@ impl App {
         });
         let rows = rows.collect();
         (format!("{:>10} {:>6}  {:<8}Function", "Samples", "%", ""), rows)
+    }
+
+    fn source_rows(&mut self) -> (String, Vec<Line<'static>>) {
+        let visible = self.visible();
+        let source = self.source.as_ref().expect("the view has a function");
+        let weight = |weight: f64| {
+            if weight == 0.0 { String::new() } else { self.state.weight_text(weight) }
+        };
+        let rows = visible.map(|i| {
+            let row = &source.listing.rows[i];
+            let line = row.line.map_or("?".into(), |line| line.to_string());
+            let numbers = format!(
+                "{:>10} {:>10} {line:>6}  ",
+                weight(row.weights.own),
+                weight(row.weights.total)
+            );
+            let style = if row.weights.total == 0.0 { DIM } else { Style::new() };
+            let text = Span::styled(row.text.replace('\t', "    "), style);
+            self.row(i == source.cursor.selected, numbers, "", text)
+        });
+        let rows = rows.collect();
+        (format!("{:>10} {:>10} {:>6}  Source", "Self", "Total", "Line"), rows)
     }
 
     /// The transforms, filter and search, if any.

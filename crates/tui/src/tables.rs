@@ -3,9 +3,11 @@
 use crate::sandwich::Sandwich;
 use model::FuncId;
 use model::cursor::Cursor;
+use model::source::Listing;
 use model::state::State;
 use model::stats;
 use model::view::matches;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Relation {
@@ -51,6 +53,26 @@ impl Callers {
             return graphs.selected();
         }
         self.rows.get(self.cursor.selected).and_then(|row| row.1)
+    }
+}
+
+/// The source of a function, with its samples by line.
+pub struct Source {
+    pub listing: Listing,
+    pub cursor: Cursor,
+}
+
+impl Source {
+    /// That of `func`, at its busiest line.
+    pub fn new(state: &State, func: FuncId, roots: &[PathBuf]) -> Self {
+        let listing = Listing::new(state, func, roots);
+        let selected = listing.hottest().unwrap_or(0);
+        Source { listing, cursor: Cursor { selected, top: selected.saturating_sub(8) } }
+    }
+
+    /// The same, after a change of the samples shown.
+    pub fn update(&mut self, state: &State, roots: &[PathBuf]) {
+        self.listing = Listing::new(state, self.listing.func, roots);
     }
 }
 

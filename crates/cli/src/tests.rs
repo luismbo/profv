@@ -310,7 +310,8 @@ fn web() {
 
 #[test]
 fn source() {
-    let code = File::ending("def main():\n    load()\n    work()\n\ndef work():\n    pass\n", ".py");
+    let code =
+        File::ending("def main():\n    load()\n    work()\n\ndef work():\n    pass\n", ".py");
     let name = code.0.file_name().unwrap().to_str().unwrap().to_owned();
     let profile = File::new(&format!(
         "main ({name}:2);load (b.py:9) 1\nmain ({name}:3);work ({name}:6) 3\nmain ({name}:3) 1\n"

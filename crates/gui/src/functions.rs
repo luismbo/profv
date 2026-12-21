@@ -11,6 +11,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, ScrollEvent, StyledText, Window, canvas, div, prelude::*, px,
     uniform_list,
 };
+use model::commands::Command;
 use model::flame::FlameGraph;
 use model::functions::Sort;
 use model::state::Selection;
@@ -338,8 +339,11 @@ impl Viewer {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     this.select_function(index, window, cx);
+                    if e.click_count == 2 {
+                        this.run(Command::ViewSource, window, cx);
+                    }
                 }),
             )
             .on_mouse_down(

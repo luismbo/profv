@@ -18,12 +18,14 @@ use ratatui::crossterm::execute;
 use std::io::{IsTerminal, stdout};
 use system::Request;
 
-/// Show `state` until the user quits.
-pub fn run(state: State) -> Result<()> {
+/// Show `state` until the user quits, with source files found where the
+/// profile says or in `roots`.
+pub fn run(state: State, roots: Vec<std::path::PathBuf>) -> Result<()> {
     if !stdout().is_terminal() {
         bail!("the output is not a terminal");
     }
     let mut app = App::new(state);
+    app.roots = roots;
     let mut terminal = ratatui::try_init().context("can't use this terminal")?;
     let result = (|| {
         execute!(stdout(), EnableMouseCapture)?;

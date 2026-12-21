@@ -757,16 +757,38 @@ fn callers_and_callees_as_graphs() {
 fn describe_copy_and_view_source() {
     let mut app = example();
     let func = app.selected().unwrap() as usize;
+    // Its samples, by line, even without a file.
     press(&mut app, "v");
+    assert_eq!(app.message, "Its source file is unknown");
+    let lines = screen(&mut app);
+    assert_eq!(lines[0], " Source of main in no file: 4 (66.7%) of 6 samples, all 2 threads");
+    assert_eq!(lines[1], "      Self      Total   Line  Source");
+    assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>(), ["4", "?", "(unknown", "line)"]);
+    press(&mut app, "RET");
     assert!(app.message.contains("no file for main"));
+    press(&mut app, "q");
+    assert_eq!(app.selected(), Some(func as FuncId));
     app.state.profile.funcs[func].file = Some("/nowhere/x.c".into());
     press(&mut app, "v");
+    assert_eq!(app.message, "Can't find /nowhere/x.c");
+    press(&mut app, "RET");
     assert_eq!(app.message, "There is no file /nowhere/x.c here");
+    press(&mut app, "v");
+    // At its busiest line, which the editor opens at.
     let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs");
     app.state.profile.funcs[func].file = Some(file.into());
-    app.state.profile.funcs[func].line = Some(7);
+    app.state.profile.frames[func].line = Some(7);
     press(&mut app, "M-.");
+    let lines = screen(&mut app);
+    assert!(lines[0].starts_with(&format!(" Source of main in {file}: 4")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.starts_with("                    4      7  ")),
+        "{lines:?}"
+    );
+    press(&mut app, "RET");
     assert_eq!(app.request.take(), Some(Request::Edit { file: file.into(), line: Some(7) }));
+    press(&mut app, "u");
+    app.state.profile.funcs[func].line = Some(7);
     press(&mut app, "=");
     let lines = screen(&mut app);
     let has = |text: &str| lines.iter().any(|line| line == text);

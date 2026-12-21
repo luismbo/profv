@@ -7,6 +7,7 @@ mod markers;
 mod menu;
 mod paint;
 mod sidebar;
+mod source;
 #[cfg(test)]
 mod tests;
 mod theme;

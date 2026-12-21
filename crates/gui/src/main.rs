@@ -88,6 +88,9 @@ fn main() -> ExitCode {
     if let Some(new) = &arguments.new {
         title = format!("{title} → {}", self::title(new));
     }
+    // Source files may be next to the profile.
+    let folder = arguments.file.parent().filter(|folder| !folder.as_os_str().is_empty());
+    let roots: Vec<_> = folder.map(|folder| folder.to_path_buf()).into_iter().collect();
     // Read while the window system gets ready.
     let reader = std::thread::spawn(move || read(&arguments));
     gpui_platform::application().run(move |cx: &mut App| {
@@ -111,7 +114,11 @@ fn main() -> ExitCode {
         };
         let window = cx.open_window(options, move |window, cx| {
             report_time(started, window);
-            cx.new(|cx| Viewer::new(state, title, window, cx))
+            cx.new(|cx| {
+                let mut viewer = Viewer::new(state, title, window, cx);
+                viewer.roots = roots;
+                viewer
+            })
         });
         cx.spawn(async move |_| {
             if let Err(error) = window.await {
