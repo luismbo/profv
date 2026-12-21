@@ -2,7 +2,7 @@
 
 use crate::tree::CallTree;
 use crate::view::View;
-use crate::{FuncId, NodeId, PathTable, Profile};
+use crate::{CategoryId, FuncId, NodeId, PathTable, Profile};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -122,12 +122,19 @@ pub struct Merged {
 }
 
 impl Merged {
-    fn new(nodes: PathTable, mut own: Vec<f64>) -> Self {
+    fn new(nodes: PathTable, categories: Vec<CategoryId>, mut own: Vec<f64>) -> Self {
         own.resize(nodes.len(), 0.0);
-        let view = View::of_nodes(nodes);
+        let view = View::of_nodes(nodes, categories);
         let weight = own.iter().sum();
         let tree = CallTree::of_own(&view, own, weight);
         Merged { view, tree }
+    }
+}
+
+/// Say that `node` is of `category`, if it is new.
+fn categorize(categories: &mut Vec<CategoryId>, node: NodeId, category: CategoryId) {
+    if categories.len() == node as usize {
+        categories.push(category);
     }
 }
 
@@ -143,6 +150,7 @@ fn add(own: &mut Vec<f64>, node: NodeId, weight: f64) {
 pub fn merged_callees(view: &View, tree: &CallTree, func: FuncId) -> Merged {
     let mut nodes = PathTable::default();
     nodes.intern(None, func);
+    let mut categories = Vec::new();
     let mut own = Vec::new();
     // The merged node of each one that is the function, or below it.
     let mut merged: Vec<Option<NodeId>> = vec![None; view.nodes.len()];
@@ -153,10 +161,12 @@ pub fn merged_callees(view: &View, tree: &CallTree, func: FuncId) -> Merged {
             continue;
         }
         let new = nodes.intern(prefix, node.item);
+        categorize(&mut categories, new, view.category(id as NodeId));
         merged[id] = Some(new);
         add(&mut own, new, tree.own[id]);
     }
-    Merged::new(nodes, own)
+    categorize(&mut categories, 0, 0);
+    Merged::new(nodes, categories, own)
 }
 
 /// Who called `func`, and who called them.
@@ -164,6 +174,7 @@ pub fn merged_callers(view: &View, tree: &CallTree, func: FuncId) -> Merged {
     let mut nodes = PathTable::default();
     nodes.intern(None, func);
     let mut own = Vec::new();
+    let mut categories = Vec::new();
     let mut inside = vec![false; view.nodes.len()];
     for id in 0..view.nodes.len() {
         let node = view.nodes.get(id as NodeId);
@@ -172,13 +183,17 @@ pub fn merged_callers(view: &View, tree: &CallTree, func: FuncId) -> Merged {
         if below || node.item != func || tree.total[id] == 0.0 {
             continue;
         }
+        categorize(&mut categories, 0, view.category(id as NodeId));
         let mut last = 0;
         let mut next = node.prefix;
-        while let Some(caller) = next.map(|caller| view.nodes.get(caller)) {
-            last = nodes.intern(Some(last), caller.item);
-            next = caller.prefix;
+        while let Some(caller) = next {
+            last = nodes.intern(Some(last), view.func(caller));
+            categorize(&mut categories, last, view.category(caller));
+            next = view.nodes.get(caller).prefix;
         }
         add(&mut own, last, tree.total[id]);
     }
-    Merged::new(nodes, own)
+    // Of the function, if nothing called it.
+    categorize(&mut categories, 0, 0);
+    Merged::new(nodes, categories, own)
 }

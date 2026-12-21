@@ -20,9 +20,9 @@ programs.
 See [its page](https://luismbo.github.io/profv/) for more pictures, a
 video, and the terminal interface.
 
-![A flame graph of one of ripgrep's threads, under a timeline of its threads](https://luismbo.github.io/profv/images/flame.png)
+![A call tree of a page's thread in Firefox, under a timeline of Firefox's threads colored by JavaScript, the DOM, layout and graphics](https://luismbo.github.io/profv/images/start.png)
 
-![A stack chart of one of ripgrep's threads, opening and searching file after file](https://luismbo.github.io/profv/images/stack.png)
+![A stack chart of the page's thread, with its markers above it](https://luismbo.github.io/profv/images/stack-markers.png)
 
 ## Formats
 
@@ -50,10 +50,12 @@ Wayland, xcb, fontconfig and FreeType (on Debian and Ubuntu:
 `libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev
 libfreetype-dev`).
 
-Try it with the profile in `demo/ripgrep.json.gz`, of ripgrep searching
-1 GB of Rust code (`demo/record.sh` records it):
+Try it with the profiles in `demo`: `firefox.json.gz`, of Firefox running
+the Firefox Profiler's examples (`demo/firefox/record.sh` records it), and
+`ripgrep.json.gz`, of ripgrep searching 1 GB of Rust code with perf
+(`demo/record.sh`):
 
-    profv gui demo/ripgrep.json.gz
+    profv gui demo/firefox.json.gz
 
 Or record your own program:
 

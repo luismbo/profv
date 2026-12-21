@@ -119,7 +119,7 @@ pub fn read(text: &str) -> Result<Option<Profile>> {
         if let Some(line) = shared.line {
             builder.saw_line(func, line);
         }
-        let id = builder.frame(Frame { func, line: shared.line, address: None });
+        let id = builder.frame(Frame { func, line: shared.line, ..Frame::default() });
         frames[i] = Some(id);
         Ok(id)
     };

@@ -146,7 +146,7 @@ fn stack_of(
             if let Some(line) = line {
                 builder.saw_line(func, line);
             }
-            stack = Some(builder.stack(stack, Frame { func, line, address: None }));
+            stack = Some(builder.stack(stack, Frame { func, line, ..Frame::default() }));
         }
         stacks.insert(id, stack);
     }
@@ -348,7 +348,7 @@ fn trace_stack(
         let frame = &frames[&id];
         let group = (!frame.category.is_empty()).then(|| frame.category.clone());
         let func = builder.func(Func { name: frame.name.clone(), group, ..Func::default() });
-        stack = Some(builder.stack(stack, Frame { func, line: None, address: None }));
+        stack = Some(builder.stack(stack, Frame { func, ..Frame::default() }));
         stacks.insert(id, stack);
     }
     Ok(stack)
@@ -393,7 +393,7 @@ fn samples_of_durations(builder: &mut Builder, thread: usize, mut events: Vec<&M
             end_of(marker).min(finish).min(open.last().map_or(f64::INFINITY, |&(end, _)| end));
         let group = marker.details.clone();
         let func = builder.func(Func { name: marker.name.clone(), group, ..Func::default() });
-        open.push((end, builder.stack(top, Frame { func, line: None, address: None })));
+        open.push((end, builder.stack(top, Frame { func, ..Frame::default() })));
     }
     while let Some((end, stack)) = open.pop() {
         sample(&mut samples, Some(stack), end);

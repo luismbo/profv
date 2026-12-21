@@ -185,6 +185,14 @@ pub fn shown_or_compared(
     if let Some(new) = new {
         profile = model::diff::merge(profile, open(new)?);
     }
+    if !samples.idle {
+        for i in 0..profile.threads.len() {
+            let idle: Vec<bool> =
+                profile.threads[i].stacks.iter().map(|&s| profile.is_idle(s)).collect();
+            let stacks = &mut profile.threads[i].stacks;
+            stacks.iter_mut().zip(idle).filter(|(_, idle)| *idle).for_each(|(s, _)| *s = None);
+        }
+    }
     let mut labels = profile.labels();
     let selection = select(&profile, samples)?;
     let transforms = transforms(&mut profile, &mut labels, stacks, matches)?;

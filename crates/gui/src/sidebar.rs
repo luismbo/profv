@@ -1,9 +1,10 @@
 //! The sidebar: details of the call node, or function, selected.
 
-use crate::theme::{Category, Theme};
+use crate::theme::Theme;
 use crate::viewer::{Drag, Tab, Viewer};
 use gpui::{AnyElement, Context, Div, div, prelude::*, px};
 use model::text::weight_text;
+use model::{CategoryId, Color};
 use model::{FuncId, Unit};
 
 pub const WIDTH: f32 = 300.0;
@@ -20,8 +21,8 @@ pub struct Details {
     pub own: f64,
     /// The weight of each category, where the call node or function ran, and
     /// where it was running itself.
-    pub running: Vec<(Category, f64)>,
-    pub own_categories: Vec<(Category, f64)>,
+    pub running: Vec<(CategoryId, f64)>,
+    pub own_categories: Vec<(CategoryId, f64)>,
 }
 
 /// The tabs that have a sidebar.
@@ -33,20 +34,20 @@ impl Viewer {
     /// What the sidebar of the tab shown is about.
     pub fn sidebar_details(&mut self) -> Option<Details> {
         let category = |viewer: &Viewer, func: FuncId| {
-            Category::of(viewer.state.profile.funcs[func as usize].kind)
+            viewer.state.view.func_category(&viewer.state.profile, func)
         };
         let (func, function, total, own, running) = match self.tab {
             Tab::FunctionList => {
                 self.update_functions();
                 let row = self.functions.rows.get(self.functions.cursor.selected)?;
                 let (func, total, own) = (row.func, row.total, row.own);
-                let mut totals = [0.0; Category::ALL.len()];
+                let mut totals = vec![0.0; self.state.profile.category_count()];
                 if let Some(sandwich) = &self.sandwich {
-                    for (node, kind) in sandwich.callee_kinds(&self.state.profile) {
-                        totals[Category::of(kind) as usize] += node;
+                    for (weight, category) in sandwich.callee_categories() {
+                        totals[category as usize] += weight;
                     }
                 }
-                let running = Category::ALL.into_iter().zip(totals);
+                let running = totals.into_iter().enumerate().map(|(c, w)| (c as CategoryId, w));
                 (func, true, total, own, running.filter(|(_, w)| *w > 0.0).collect())
             }
             Tab::CallTree if self.tree.is_inverted() => {
@@ -158,17 +159,17 @@ impl Viewer {
                 .child(left)
                 .child(div().text_color(theme.dim_text).child(right))
         };
-        let breakdown = |categories: &[(Category, f64)], of: f64| -> Vec<Div> {
+        let breakdown = |categories: &[(CategoryId, f64)], of: f64| -> Vec<Div> {
             let mut categories = categories.to_vec();
             categories.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let grey = Category::Grey;
             categories
                 .into_iter()
                 .flat_map(|(category, weight)| {
                     let share = (weight / of).clamp(0.0, 1.0) as f32;
-                    let color = match category {
+                    let category = profile.category(category);
+                    let color = match category.color {
                         // Grey is the color behind bars too.
-                        c if c == grey => theme.dim_text,
+                        Color::Grey | Color::Transparent => theme.dim_text,
                         c => theme.category(c, true),
                     };
                     let bar = div()
@@ -177,7 +178,7 @@ impl Viewer {
                         .h(px(5.0))
                         .bg(theme.hover)
                         .child(div().h_full().w(gpui::relative(share)).bg(color));
-                    let name = category.name().to_owned();
+                    let name = category.name.clone();
                     [line(name, number(weight), percent(weight, of), true), bar]
                 })
                 .collect()

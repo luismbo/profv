@@ -23,14 +23,15 @@
   native program: no browser, and quick with large profiles. The same views
   are in the terminal, and its reports are text or JSON, for scripts and
   agents.</p>
-  <p>The profile on this page is of <a href="https://github.com/BurntSushi/ripgrep">ripgrep</a>
-  searching 1 GB of Rust code, with four threads, recorded with <code>perf</code>.</p>
+  <p>The profile on this page is of Firefox running the Firefox Profiler’s
+  examples, which sort numbers, draw on a canvas and change a page, recorded
+  with Firefox’s own profiler.</p>
   <figure class="hero">
     <video id="tour" autoplay muted loop playsinline width="1280" height="800"
            poster="images/start.png" src="images/tour.mp4"
            aria-label="Selecting a time range in the timeline. The call tree follows, and then the same samples are shown as a flame graph, a stack chart and a list of functions."></video>
     <img src="images/start.png" width="1280" height="800"
-         alt="A call tree of one of ripgrep's threads under a timeline of its five threads.">
+         alt="A call tree of the page's thread under a timeline of four of Firefox's threads, colored by what the code was doing: JavaScript, the DOM, layout and graphics.">
     <button type="button" onclick="const v = document.getElementById('tour');
       if (v.paused) v.play(); else v.pause();
       this.textContent = v.paused ? 'Play' : 'Pause'">Pause</button>
@@ -43,16 +44,15 @@
   focus on, merge or drop a function, and every view follows.</p>
   <div class="views">
     <figure class="wide">
-      <img loading="lazy" src="images/stack.png" width="1280" height="800"
-           alt="A stack chart of one of ripgrep's threads, opening and searching file after file, under a timeline of its threads.">
+      <img loading="lazy" src="images/stack-markers.png" width="1280" height="800"
+           alt="A stack chart of the page's thread, with the markers of its page loads, clicks and long tasks above it, under a timeline of Firefox's threads.">
       <figcaption><h3>Stack chart and timeline</h3>
-      <p>What each thread was doing over time. Markers, such as garbage
-      collections and phases that the program marked, show above it in
-      profiles that have them.</p></figcaption>
+      <p>What each thread was doing over time, with what the program marked,
+      such as page loads, events and garbage collections.</p></figcaption>
     </figure>
     <figure>
       <img loading="lazy" src="images/start.png" width="1280" height="800"
-           alt="Call tree with total and self samples, and a sidebar with the categories of the selected function, of one of ripgrep's threads.">
+           alt="Call tree with total and self samples, and a sidebar with the categories of the selected function.">
       <figcaption><h3>Call tree</h3>
       <p>Top-down, or inverted to start from the functions that take the time.</p></figcaption>
     </figure>
@@ -67,6 +67,12 @@
            alt="List of functions, with the callers and callees of the selected one.">
       <figcaption><h3>Functions</h3>
       <p>A sortable list, with the callers and callees of the one selected.</p></figcaption>
+    </figure>
+    <figure>
+      <img loading="lazy" src="images/markers.png" width="1280" height="800"
+           alt="Chart of markers over time: page loads, paints, long tasks, IPC and DOM events.">
+      <figcaption><h3>Markers</h3>
+      <p>Events that the program marked, in a chart or a table.</p></figcaption>
     </figure>
   </div>
   <p style="margin-top:28px">It also shows the source of a function, and its
@@ -125,11 +131,11 @@
   <h2>In a script</h2>
   <p>Reports are text, like those of perf, or JSON with <code>--json</code>,
   for programs and agents that ask about a profile.</p>
-  <pre>$ profv info ripgrep.json.gz
+  <pre>$ profv info firefox.json.gz
 <!-- info.txt --></pre>
-  <pre>$ profv report ripgrep.json.gz -n 10
+  <pre>$ profv report firefox.json.gz -t examples.localhost -n 10
 <!-- report.txt --></pre>
-  <pre>$ profv callers ripgrep.json.gz malloc
+  <pre>$ profv callers firefox.json.gz -t examples.localhost mergeSort
 <!-- callers.txt --></pre>
   <p>There are reports of the call tree, of where in its source or machine
   code a function spent its samples, of markers, and of the differences
@@ -155,10 +161,10 @@
   or build it with Rust:</p>
   <pre>cargo install --locked --git https://github.com/luismbo/profv profv profv-gui</pre>
   <p>Then open the profile shown on this page, which is in the repository as
-  <a href="ripgrep.json.gz"><code>demo/ripgrep.json.gz</code></a>:</p>
-  <pre>profv gui ripgrep.json.gz
-profv tui ripgrep.json.gz
-profv report ripgrep.json.gz</pre>
+  <a href="firefox.json.gz"><code>demo/firefox.json.gz</code></a>:</p>
+  <pre>profv gui firefox.json.gz
+profv tui firefox.json.gz
+profv report firefox.json.gz</pre>
   <p>Or record your own program:</p>
   <pre>perf record -g ./my-program
 profv gui perf.data</pre>

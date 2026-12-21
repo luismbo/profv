@@ -112,7 +112,7 @@ pub fn read(path: &Path, text: &str) -> Result<Option<Profile>> {
                 if let Some(line) = line {
                     builder.saw_line(func, line);
                 }
-                Frame { func, line, address: None }
+                Frame { func, line, ..Frame::default() }
             });
             stack = Some(builder.stack(stack, frame));
         }

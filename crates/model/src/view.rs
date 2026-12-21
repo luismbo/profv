@@ -4,9 +4,9 @@
 //! samples. Each stack is rewritten once, however many samples it has.
 
 use crate::tree::Callees;
-use crate::{FuncId, NodeId, PathTable, Profile, StackId};
+use crate::{CategoryId, FuncId, NodeId, PathTable, Profile, StackId};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transform {
@@ -96,8 +96,12 @@ pub struct ViewOptions {
 pub struct View {
     /// Paths of functions.
     pub nodes: PathTable,
+    /// Of each node: that of the frames it was made of.
+    categories: Vec<CategoryId>,
     of_stack: Vec<Option<NodeId>>,
     pub(crate) callees: Arc<Callees>,
+    /// Of each function, once asked for.
+    func_categories: OnceLock<Vec<CategoryId>>,
 }
 
 /// Whether `name` has any of the comma-separated strings of `pattern`, in
@@ -143,23 +147,24 @@ fn used_stacks(profile: &Profile) -> Vec<bool> {
 
 impl View {
     pub fn new(profile: &Profile, options: &ViewOptions) -> Self {
-        let (nodes, of_stack) = if options.transforms.is_empty() && options.filter.is_none() {
-            Self::plain(profile)
-        } else {
-            Self::rewritten(profile, options)
-        };
+        let (nodes, categories, of_stack) =
+            if options.transforms.is_empty() && options.filter.is_none() {
+                Self::plain(profile)
+            } else {
+                Self::rewritten(profile, options)
+            };
         let callees = Arc::new(Callees::new(&nodes));
-        View { nodes, of_stack, callees }
+        View { nodes, categories, of_stack, callees, func_categories: OnceLock::new() }
     }
 
-    /// A view of `nodes`, which are of no stack.
-    pub(crate) fn of_nodes(nodes: PathTable) -> Self {
+    /// A view of `nodes`, which are of no stack, of `categories`.
+    pub(crate) fn of_nodes(nodes: PathTable, categories: Vec<CategoryId>) -> Self {
         let callees = Arc::new(Callees::new(&nodes));
-        View { nodes, of_stack: Vec::new(), callees }
+        View { nodes, categories, of_stack: Vec::new(), callees, func_categories: OnceLock::new() }
     }
 
     /// The nodes of stacks as they are, each from that of its prefix.
-    fn plain(profile: &Profile) -> (PathTable, Vec<Option<NodeId>>) {
+    fn plain(profile: &Profile) -> (PathTable, Vec<CategoryId>, Vec<Option<NodeId>>) {
         let mut used = used_stacks(profile);
         // Prefixes come before the stacks that use them.
         for id in (0..used.len()).rev() {
@@ -168,25 +173,42 @@ impl View {
             }
         }
         let mut nodes = PathTable::default();
+        let mut categories = Vec::new();
         let mut of_stack: Vec<Option<NodeId>> = vec![None; used.len()];
         for id in (0..used.len()).filter(|&id| used[id]) {
             let stack = profile.stacks.get(id as StackId);
             let prefix = stack.prefix.and_then(|prefix| of_stack[prefix as usize]);
             let func = profile.frames[stack.item as usize].func;
-            of_stack[id] = Some(nodes.intern(prefix, func));
+            let node = nodes.intern(prefix, func);
+            if node as usize == categories.len() {
+                categories.push(profile.frame_category(stack.item));
+            }
+            of_stack[id] = Some(node);
         }
-        (nodes, of_stack)
+        (nodes, categories, of_stack)
     }
 
-    fn rewritten(profile: &Profile, options: &ViewOptions) -> (PathTable, Vec<Option<NodeId>>) {
+    fn rewritten(
+        profile: &Profile,
+        options: &ViewOptions,
+    ) -> (PathTable, Vec<CategoryId>, Vec<Option<NodeId>>) {
         let matching: Option<Vec<bool>> = options
             .filter
             .as_ref()
             .map(|filter| profile.funcs.iter().map(|f| matches(filter, &f.name)).collect());
         let mut nodes = PathTable::default();
+        let mut categories = Vec::new();
         let (mut last, mut path): (Vec<FuncId>, Vec<NodeId>) = Default::default();
         let mut rewrite = |id: usize| {
             let frames = profile.stacks.items(id as StackId);
+            // A function's, from its innermost frame, if it is still there.
+            let category = |func: FuncId| {
+                let frame = frames.iter().rev().find(|&&f| profile.frames[f as usize].func == func);
+                match frame {
+                    Some(&frame) => profile.frame_category(frame),
+                    None => profile.funcs[func as usize].kind.category(),
+                }
+            };
             let funcs = frames.iter().map(|&f| profile.frames[f as usize].func).collect();
             let stack = options
                 .transforms
@@ -199,7 +221,11 @@ impl View {
             let common = stack.iter().zip(&last).take_while(|(a, b)| a == b).count();
             path.truncate(common);
             for &func in &stack[common..] {
-                path.push(nodes.intern(path.last().copied(), func));
+                let node = nodes.intern(path.last().copied(), func);
+                if node as usize == categories.len() {
+                    categories.push(category(func));
+                }
+                path.push(node);
             }
             last = stack;
             path.last().copied()
@@ -210,7 +236,25 @@ impl View {
             .enumerate()
             .map(|(id, used)| if *used { rewrite(id) } else { None })
             .collect();
-        (nodes, of_stack)
+        (nodes, categories, of_stack)
+    }
+
+    /// The category of `node`.
+    pub fn category(&self, node: NodeId) -> CategoryId {
+        self.categories[node as usize]
+    }
+
+    /// The category of function `func`: of its first node, or of its kind.
+    pub fn func_category(&self, profile: &Profile, func: FuncId) -> CategoryId {
+        let categories = self.func_categories.get_or_init(|| {
+            let mut categories: Vec<Option<CategoryId>> = vec![None; profile.funcs.len()];
+            for node in 0..self.nodes.len() as NodeId {
+                categories[self.func(node) as usize].get_or_insert(self.category(node));
+            }
+            let kind = |func: usize| profile.funcs[func].kind.category();
+            categories.iter().enumerate().map(|(f, c)| c.unwrap_or_else(|| kind(f))).collect()
+        });
+        categories.get(func as usize).copied().unwrap_or(0)
     }
 
     /// The call node of a sample with `stack`, or `None` if it is not shown.

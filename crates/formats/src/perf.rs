@@ -268,6 +268,7 @@ pub fn read(text: &str, options: &Options) -> Result<Option<Profile>> {
                     func,
                     line: line.place.map(|(_, number)| number),
                     address: u64::from_str_radix(line.address, 16).ok(),
+                    category: None,
                 }
             });
             stack = Some(builder.stack(stack, frame));

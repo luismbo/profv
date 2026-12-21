@@ -1,7 +1,7 @@
 //! What appears next to the mouse when it is on a box.
 
 use crate::graphs::Hovered;
-use crate::theme::{Category, Theme};
+use crate::theme::Theme;
 use crate::timeline::Spot;
 use crate::tree::percent_text;
 use crate::viewer::{Tab, Viewer};
@@ -9,8 +9,9 @@ use gpui::{
     AnyElement, Bounds, Div, Hsla, Pixels, Point, Window, anchored, deferred, div, point,
     prelude::*, px, size,
 };
+use model::CategoryId;
 use model::text::{brief_length, unit_name, weight_text};
-use model::{FuncId, NodeId, Unit};
+use model::{NodeId, Unit};
 
 /// How far from the mouse it is.
 const OFFSET: f32 = 11.0;
@@ -23,7 +24,7 @@ pub struct Breakdown {
     pub total: f64,
     pub own: f64,
     /// The total of each category that has some.
-    pub categories: Vec<(Category, f64)>,
+    pub categories: Vec<(CategoryId, f64)>,
 }
 
 impl Viewer {
@@ -32,12 +33,11 @@ impl Viewer {
         if self.breakdown.as_ref().is_none_or(|breakdown| breakdown.node != node) {
             let (view, tree) = (&self.state.view, &self.state.tree);
             let below = self.state.nodes_below(&view.nodes.items(node), false);
-            let mut totals = [0.0; Category::ALL.len()];
+            let mut totals = vec![0.0; self.state.profile.category_count()];
             for (id, _) in below.iter().enumerate().filter(|(_, below)| **below) {
-                let kind = self.state.profile.funcs[view.func(id as NodeId) as usize].kind;
-                totals[Category::of(kind) as usize] += tree.own[id];
+                totals[view.category(id as NodeId) as usize] += tree.own[id];
             }
-            let categories = Category::ALL.into_iter().zip(totals);
+            let categories = totals.into_iter().enumerate().map(|(c, w)| (c as CategoryId, w));
             self.breakdown = Some(Breakdown {
                 node,
                 total: tree.total[node as usize],
@@ -60,14 +60,15 @@ impl Viewer {
             let header = header(amount, None, name, theme);
             return Some(frame(mouse, header, None, details, theme, window));
         }
-        let (mouse, func, amount, meters) = match self.tab {
+        let (mouse, func, category, amount, meters) = match self.tab {
             Tab::FunctionList => {
                 let sandwich = self.sandwich.as_ref()?;
                 let mouse = sandwich.mouse?;
                 let (callers, node) = sandwich.at(mouse)?;
                 let total = sandwich.total(callers, node);
                 let func = sandwich.func(callers, node);
-                (mouse, func, percent_text(self.state.percent(total)), None)
+                let category = sandwich.category(callers, node);
+                (mouse, func, category, percent_text(self.state.percent(total)), None)
             }
             Tab::FlameGraph | Tab::StackChart => {
                 let mouse = self.graphs.mouse?;
@@ -82,7 +83,8 @@ impl Viewer {
                     let breakdown = self.breakdown(node).clone();
                     self.render_meters(&breakdown, theme)
                 });
-                (mouse, self.state.view.func(node), amount, meters)
+                let category = self.state.view.category(node);
+                (mouse, self.state.view.func(node), category, amount, meters)
             }
             _ => return None,
         };
@@ -96,10 +98,11 @@ impl Viewer {
         if let Some(first) = group_label.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let mut details = vec![("Kind".to_owned(), Category::of(function.kind).name().to_owned())];
+        let category = profile.category(category);
+        let mut details = vec![("Category".to_owned(), category.name.clone())];
         details.extend(file.map(|file| ("File".to_owned(), file)));
         details.extend(function.group.clone().map(|group| (group_label, group)));
-        let swatch = theme.category(Category::of(function.kind), true);
+        let swatch = theme.box_colors(category.color, true).0;
         let header = header(amount, Some(swatch), function.name.clone(), theme);
         Some(frame(mouse, header, meters, details, theme, window))
     }
@@ -127,19 +130,22 @@ impl Viewer {
         let full = &profile.range;
         let thread = &profile.threads[thread];
         let node = self.state.view.node(thread.stacks[i])?;
-        let funcs = self.state.view.nodes.items(node);
+        let view = &self.state.view;
+        let nodes = view.nodes.paths(node);
+        let funcs = view.nodes.items(node);
         let leaf = &profile.funcs[*funcs.last()? as usize];
-        let category = |func: FuncId| Category::of(profile.funcs[func as usize].kind);
-        let swatch = theme.category(category(*funcs.last()?), true);
+        let category = |node: NodeId| profile.category(view.category(node));
+        let swatch = theme.box_colors(category(node).color, true).0;
         let amount = brief_length(thread.times[i] - full.start);
         let header = header(amount, Some(swatch), leaf.name.clone(), theme);
         const MOST: usize = 30;
-        let lines = funcs.iter().rev().take(MOST).map(|&func| {
+        let lines = funcs.iter().zip(&nodes).rev().take(MOST).map(|(&func, &node)| {
+            let color = theme.box_colors(category(node).color, true).0;
             div()
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .child(div().flex_none().size(px(8.0)).bg(theme.category(category(func), true)))
+                .child(div().flex_none().size(px(8.0)).bg(color))
                 .child(div().min_w_0().truncate().child(self.state.label(func).to_owned()))
         });
         let more = funcs.len().saturating_sub(MOST);
@@ -154,7 +160,7 @@ impl Viewer {
             });
         let details = vec![
             ("Thread".to_owned(), thread.name.clone()),
-            ("Kind".to_owned(), category(*funcs.last()?).name().to_owned()),
+            ("Category".to_owned(), category(node).name.clone()),
         ];
         Some(frame(mouse, header, Some(stack), details, theme, window))
     }
@@ -167,12 +173,13 @@ impl Viewer {
             _ => format!("{} {}", weight_text(weight, unit), unit_name(unit)),
         };
         // The samples where the function itself was running are all of its kind.
-        let func = self.state.view.func(breakdown.node);
-        let own_category = Category::of(self.state.profile.funcs[func as usize].kind);
+        let own_category = self.state.view.category(breakdown.node);
         let own = |category| if category == own_category { breakdown.own } else { 0.0 };
-        let mut rows = vec![("Overall", theme.sample, breakdown.total, breakdown.own)];
+        let profile = &self.state.profile;
+        let mut rows = vec![("Overall".to_owned(), theme.sample, breakdown.total, breakdown.own)];
         rows.extend(breakdown.categories.iter().map(|&(category, total)| {
-            (category.name(), theme.category(category, true), total, own(category))
+            let color = theme.box_colors(profile.category(category).color, true).0;
+            (profile.category(category).name.clone(), color, total, own(category))
         }));
         let meter =
             |value: f64, color: Hsla| {
@@ -191,8 +198,9 @@ impl Viewer {
                 .children(cells.into_iter().map(|cell| row().justify_end().child(cell)))
         };
         let text = |text: String| div().child(text).into_any_element();
-        let names =
-            rows.iter().map(|row| div().text_color(theme.dim_text).child(row.0).into_any_element());
+        let names = rows
+            .iter()
+            .map(|row| div().text_color(theme.dim_text).child(row.0.clone()).into_any_element());
         let meters = rows.iter().map(|&(_, color, total, own)| {
             div()
                 .w(px(METER))

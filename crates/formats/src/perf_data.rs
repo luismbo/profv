@@ -675,7 +675,7 @@ impl Namer {
                 if let Some(line) = line {
                     builder.saw_line(id, line);
                 }
-                frames.push(Frame { func: id, line, address });
+                frames.push(Frame { func: id, line, address, category: None });
             }
             self.frames.insert(place, frames);
         }

@@ -146,7 +146,7 @@ fn parse(path: &Path, data: &[Value]) -> Result<Profile> {
             },
         };
         let line = item(2).natural().map(|line| line as u32);
-        stacks.push(builder.stack(prefix, Frame { func, line, address: None }));
+        stacks.push(builder.stack(prefix, Frame { func, line, ..Frame::default() }));
     }
 
     let threads = property(data, "threads").list();

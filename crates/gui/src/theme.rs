@@ -1,7 +1,7 @@
 //! Colors and sizes, those of the Firefox Profiler.
 
 use gpui::{App, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb, rgba};
-use model::Kind;
+use model::Color;
 
 pub const FONT_SIZE: Pixels = px(11.0);
 /// The height of a row of text.
@@ -158,14 +158,22 @@ impl Theme {
         }
     }
 
-    /// The color of `category`, for what is selected or else for what is not.
-    pub fn category(&self, category: Category, selected: bool) -> Hsla {
-        let (light, dark) = match category {
-            Category::Grey => (0xb1b1b3, 0x737373),
-            Category::Yellow => (0xffe129, 0xbe9b00),
-            Category::Purple => (0x6200a4, 0x8a00eb),
-            Category::Orange => (0xff9400, 0xd76e00),
-            Category::Blue => (0x45a1ff, 0x45a1ff),
+    /// The color of a category, for what is selected or else for what is not.
+    pub fn category(&self, color: Color, selected: bool) -> Hsla {
+        let (light, dark) = match color {
+            Color::Grey => (0xb1b1b3, 0x737373),
+            Color::DarkGray => (0x737373, 0x5c5c5f),
+            Color::Yellow => (0xffe129, 0xbe9b00),
+            Color::Orange => (0xff9400, 0xd76e00),
+            Color::Purple => (0x6200a4, 0x8a00eb),
+            Color::Blue => (0x45a1ff, 0x45a1ff),
+            Color::LightBlue => (0x75baff, 0x5a9fe6),
+            Color::Green => (0x30e60b, 0x12bc00),
+            Color::Red => (0xff0039, 0xd70022),
+            Color::LightRed => (0xff6a75, 0xe5505b),
+            Color::Brown => (0xb6763a, 0x8f5a2a),
+            Color::Magenta => (0xed00b5, 0xc000a0),
+            Color::Transparent => return Hsla::transparent_black(),
         };
         let color = Hsla::from(rgb(if self.dark { dark } else { light }));
         Hsla { a: if selected { 1.0 } else { 0.4 }, ..color }
@@ -174,54 +182,29 @@ impl Theme {
 
 impl Theme {
     /// The colors of a box and of its text.
-    pub fn box_colors(&self, category: Category, highlighted: bool) -> (Hsla, Hsla) {
-        let color = self.category(category, true);
+    pub fn box_colors(&self, color: Color, highlighted: bool) -> (Hsla, Hsla) {
+        // What isn't drawn in graphs, as waiting, is in boxes.
+        let color = if color == Color::Transparent { Color::Grey } else { color };
+        let category = self.category(color, true);
         if highlighted {
-            let white = matches!(category, Category::Purple | Category::Orange);
-            return (color, if white { gpui::white() } else { self.text });
+            let white = matches!(
+                color,
+                Color::Purple
+                    | Color::Orange
+                    | Color::Red
+                    | Color::Magenta
+                    | Color::Brown
+                    | Color::DarkGray
+            );
+            return (category, if white { gpui::white() } else { self.text });
         }
-        let alpha = match (category, self.dark) {
-            (Category::Yellow, true) => 0x85,
-            (Category::Yellow, false) | (Category::Purple, true) => 0x70,
+        let alpha = match (color, self.dark) {
+            (Color::Yellow, true) => 0x85,
+            (Color::Yellow, false) | (Color::Purple, true) => 0x70,
             _ => 0x60,
         };
+        let color = category;
         (Hsla { a: alpha as f32 / 255.0, ..color }, self.text)
-    }
-}
-
-/// The colors that tell kinds of functions apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Category {
-    Grey,
-    Yellow,
-    Purple,
-    Orange,
-    Blue,
-}
-
-impl Category {
-    /// In the order that graphs pile them, from the bottom.
-    pub const ALL: [Category; 5] =
-        [Category::Grey, Category::Yellow, Category::Purple, Category::Orange, Category::Blue];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Category::Grey => "Unknown",
-            Category::Yellow => "Code",
-            Category::Purple => "Foreign code",
-            Category::Orange => "GC",
-            Category::Blue => "Assembly",
-        }
-    }
-
-    pub fn of(kind: Kind) -> Self {
-        match kind {
-            Kind::Code => Category::Yellow,
-            Kind::Foreign => Category::Purple,
-            Kind::Assembly => Category::Blue,
-            Kind::Gc => Category::Orange,
-            Kind::Unknown | Kind::Group => Category::Grey,
-        }
     }
 }
 

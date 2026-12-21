@@ -1,7 +1,7 @@
 //! The call tree, as a table.
 
 use crate::paint::{SCROLL_BAR, polygon, scroll_bar};
-use crate::theme::{Category, ROW, Theme};
+use crate::theme::{ROW, Theme};
 use crate::viewer::Viewer;
 use gpui::{
     AnyElement, Context, HighlightStyle, Hsla, MouseButton, MouseDownEvent, Pixels, StyledText,
@@ -164,7 +164,7 @@ impl Viewer {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(&Row { func, depth, own, total, expandable, expanded, .. }) =
+        let Some(&Row { func, category, depth, own, total, expandable, expanded, .. }) =
             self.tree.rows.get(index)
         else {
             return div().into_any_element();
@@ -196,7 +196,7 @@ impl Viewer {
         };
         let name =
             StyledText::new(name).with_highlights(matches.into_iter().map(|range| (range, style)));
-        let category = theme.category(Category::of(profile.funcs[func as usize].kind), true);
+        let category = theme.box_colors(profile.category(category).color, true).0;
         let toggle = cx.listener(move |this, e: &MouseDownEvent, window, cx| {
             if this.tree.rows.get(index).is_some_and(|row| row.expandable) {
                 this.select_row(index, window, cx);

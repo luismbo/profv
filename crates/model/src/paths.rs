@@ -90,6 +90,13 @@ impl PathTable {
         ids.reverse();
     }
 
+    /// The paths that lead to `id`, from the first, and `id`.
+    pub fn paths(&self, id: u32) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.path(Some(id), &mut ids);
+        ids
+    }
+
     /// The items of path `id`, in order.
     pub fn items(&self, id: u32) -> Vec<u32> {
         let mut ids = Vec::new();

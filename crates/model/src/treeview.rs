@@ -4,7 +4,7 @@ use crate::cursor::Cursor;
 use crate::inverted::InvertedTree;
 use crate::state::State;
 use crate::view::Transform;
-use crate::{FuncId, PathTable, Profile};
+use crate::{CategoryId, FuncId, PathTable, Profile};
 use std::collections::{HashMap, HashSet};
 
 /// Trees can have millions of nodes, and inverted ones many more.
@@ -17,6 +17,7 @@ type Id = u32;
 pub struct Row {
     id: Id,
     pub func: FuncId,
+    pub category: CategoryId,
     pub depth: usize,
     /// The index of the caller's row.
     parent: Option<usize>,
@@ -165,7 +166,12 @@ impl TreeView {
                 None => state.tree.own[id as usize],
             };
             let func = self.func(state, id);
-            rows.push(Row { id, func, depth, parent, own, total, expandable, expanded });
+            let category = match &self.inverted {
+                Some(tree) => tree.category(&state.view, id),
+                None => state.view.category(id),
+            };
+            let row = Row { id, func, category, depth, parent, own, total, expandable, expanded };
+            rows.push(row);
             if expanded {
                 let children = self.children(state, Some(id)).into_iter().rev();
                 pending.extend(children.map(|child| (child, depth + 1, Some(index))));

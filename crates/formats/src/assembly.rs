@@ -280,7 +280,7 @@ mod tests {
             ..Func::default()
         });
         p.libraries.extend(library);
-        p.frames.push(Frame { func: 0, line: None, address: Some(address) });
+        p.frames.push(Frame { address: Some(address), ..Frame::default() });
         let mut thread = Thread::default();
         thread.stacks.push(p.stacks.intern_path([0]));
         p.threads.push(thread);

@@ -6,7 +6,7 @@
 
 use crate::tree::CallTree;
 use crate::view::View;
-use crate::{FuncId, NodeId};
+use crate::{CategoryId, FuncId, NodeId};
 use std::ops::Range;
 
 /// The index of a node of an inverted tree, for that tree only.
@@ -65,6 +65,11 @@ impl InvertedTree {
 
     pub fn func(&self, node: InvertedId) -> FuncId {
         self.nodes[node as usize].func
+    }
+
+    /// That of the first call node that `node` stands for.
+    pub fn category(&self, view: &View, node: InvertedId) -> CategoryId {
+        view.category(self.nodes[node as usize].calls[0].0)
     }
 
     /// The weight of the samples where the function was called through this

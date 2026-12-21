@@ -3,7 +3,7 @@
 
 use crate::graphs::{Boxes, paint_boxes};
 use crate::paint::{SCROLL_BAR, scroll_bar};
-use crate::theme::{Category, ROW, Theme};
+use crate::theme::{ROW, Theme};
 use crate::tree::{percent_text, titles};
 use crate::viewer::{Viewer, scroll_delta};
 use gpui::{
@@ -11,6 +11,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, ScrollEvent, StyledText, Window, canvas, div, prelude::*, px,
     uniform_list,
 };
+use model::CategoryId;
 use model::commands::Command;
 use model::flame::FlameGraph;
 use model::functions::Sort;
@@ -103,18 +104,17 @@ impl Sandwich {
         self.side(callers).merged.view.func(node)
     }
 
+    /// The category of `node`, of the callers or the callees.
+    pub fn category(&self, callers: bool, node: NodeId) -> CategoryId {
+        self.side(callers).merged.view.category(node)
+    }
+
     /// The weight of the samples where each callee, or the function, was
-    /// running itself, with its kind.
-    pub fn callee_kinds<'a>(
-        &'a self,
-        profile: &'a model::Profile,
-    ) -> impl Iterator<Item = (f64, model::Kind)> + 'a {
+    /// running itself, with its category.
+    pub fn callee_categories(&self) -> impl Iterator<Item = (f64, CategoryId)> + '_ {
         let merged = &self.callees.merged;
         let nodes = 0..merged.tree.own.len() as NodeId;
-        nodes.map(move |node| {
-            let func = merged.view.func(node);
-            (merged.tree.own[node as usize], profile.funcs[func as usize].kind)
-        })
+        nodes.map(move |node| (merged.tree.own[node as usize], merged.view.category(node)))
     }
 
     /// The weight of the samples of `node`.
@@ -304,7 +304,8 @@ impl Viewer {
         };
         let name =
             StyledText::new(name).with_highlights(matches.into_iter().map(|range| (range, style)));
-        let category = theme.category(Category::of(profile.funcs[func as usize].kind), true);
+        let category = profile.category(self.state.view.func_category(profile, func));
+        let category = theme.box_colors(category.color, true).0;
         div()
             .id(index)
             .flex()
@@ -495,7 +496,8 @@ impl Viewer {
                 let func = side.merged.view.func(cell.node);
                 let top = side.top(callers, depth);
                 let columns = cell.start * 2..cell.end * 2;
-                boxes.add(&self.state.profile, depth, top, columns, cell.node, func);
+                let category = self.state.profile.category(side.merged.view.category(cell.node));
+                boxes.add(category.color, depth, top, columns, cell.node, func);
             }
         }
         Some((boxes.drawn, scale))

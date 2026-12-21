@@ -37,11 +37,17 @@ It shows profiles that other programs record. It does not record them.
 - The web page (`site/`, `site.yml`) is built on each push to main, with
   pictures and a video that the GUI draws off-screen, the TUI as HTML and
   the CLI's reports, all of the demo profile, and published on GitHub
-  Pages. The demo, `demo/ripgrep.json.gz`, is ripgrep searching Cargo's
-  copies of crates, recorded with perf and DWARF stacks by
-  `demo/record.sh`, and saved named, without local folders, as CI has
-  neither the binaries nor the kernel. The GUI starts with the busiest
-  thread.
+  Pages. The demo, `demo/firefox.json.gz`, is Firefox running the
+  Firefox Profiler's examples, which a page clicks through, recorded by
+  `demo/firefox/record.sh`: Mozilla's Firefox, headless, driven through
+  Marionette, starts its profiler once it is up, and profiler-cli names
+  its code with Mozilla's symbol server. It keeps the four threads that
+  work, without Firefox's folder, the CPU's name and telemetry, and without
+  screenshots, which aren't shown. `demo/ripgrep.json.gz` is ripgrep
+  searching Cargo's copies of crates, recorded with perf and DWARF stacks
+  by `demo/record.sh`, and saved named, without local folders, as CI has
+  neither the binaries nor the kernel. The GUI starts with the first thread
+  that did a fair share of the work, not counting what waited.
 
 ## Design
 
@@ -50,6 +56,14 @@ It shows profiles that other programs record. It does not record them.
 - Tables of functions, frames, stacks and samples, as in the Firefox
   Profiler's format. Frames keep lines and addresses. Samples have one
   weight: if perf recorded several events, `--event` chooses which to read.
+- Frames have categories, which say what the code was doing: those of the
+  profiler (Firefox's JavaScript, DOM, Layout, Idle…, with frames that have
+  none taking their caller's), or else those of the kinds of functions.
+  Each call node has that of its frames, and a sample that of its node.
+  Samples of an idle category don't count as work: the CLI leaves them out
+  unless `--idle`, timelines don't draw them, and the GUI's first thread is
+  chosen without them. Exports still write kinds as categories, as eprof
+  does, so those of the profiler are lost.
 - Transforms are applied once per unique stack, not once per sample.
 - A sample stands for the time since the one before. But unless idle threads
   were sampled too, it only stands for the CPU time used after a long gap, as
@@ -250,6 +264,15 @@ pinned, and code that uses it stays in the `gui` crate.
    view switches to it; in the GUI, the Assembly button or `a`. Checked
    against `perf script` and `go tool pprof -disasm`. Not yet: ARM code,
    and the kernel's (it needs vmlinux).
+
+   Compared with the Firefox Profiler on a profile of Firefox itself, done:
+   its categories, threads named by the site of their pages, and paths of
+   Mozilla's sources (`git:`, `hg:`, `s3:`, `cargo:`) as those of files.
+   Not yet: a filter to show only JavaScript or only native code (frames
+   of JIT-compiled code are addresses until then), Firefox's own format,
+   naming code with a symbol server, screenshots, counters of memory and
+   CPU, network and IPC tracks, threads grouped by process, allocations,
+   and transforms by category, own samples or markers.
 
 ## Risks
 

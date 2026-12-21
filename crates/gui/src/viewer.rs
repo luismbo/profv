@@ -167,7 +167,8 @@ fn first_thread(timeline: &Timeline, profile: &Profile) -> Vec<usize> {
     if let Some(thread) = profile.comparison {
         return vec![thread];
     }
-    let total = |thread: usize| profile.threads[thread].total();
+    // Of samples that were working: those of threads that wait may be many.
+    let total = |thread: usize| profile.busy(&profile.threads[thread]);
     let tracks: Vec<usize> = timeline.tracks.iter().map(|track| track.thread).collect();
     let most = tracks.iter().map(|&thread| total(thread)).fold(0.0, f64::max);
     match tracks.into_iter().find(|&thread| total(thread) > 0.0 && total(thread) >= most / 4.0) {

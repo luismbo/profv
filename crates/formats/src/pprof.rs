@@ -377,7 +377,7 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                                         let func = builder.func(func);
                                         let line = (number != 0).then_some(number as u32);
                                         let address = Some(location.address).filter(|&a| a != 0);
-                                        Frame { func, line, address }
+                                        Frame { func, line, address, category: None }
                                     }
                                     None => {
                                         let name = match &library {
@@ -397,6 +397,7 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                                             func: builder.func(func),
                                             line: None,
                                             address: Some(location.address),
+                                            category: None,
                                         }
                                     }
                                 };

@@ -517,8 +517,23 @@ impl App {
     fn box_color(&self, func: FuncId, several: bool) -> (u8, u8) {
         const GREY: &[u8] = &[250, 247];
         let searched = self.matching.get(func as usize);
-        let colors: &[u8] = match self.state.profile.funcs[func as usize].kind {
+        let profile = &self.state.profile;
+        // By the profiler's categories, if it has them.
+        let category = (!profile.categories.is_empty())
+            .then(|| profile.category(self.state.view.func_category(profile, func)).color);
+        let colors: &[u8] = match profile.funcs[func as usize].kind {
             _ if several || searched == Some(&false) => GREY,
+            _ if category.is_some() => match category.unwrap() {
+                model::Color::Yellow => &[220, 226, 228, 222],
+                model::Color::Orange => &[208, 209, 215, 214],
+                model::Color::Purple => &[141, 135, 177, 183],
+                model::Color::Blue | model::Color::LightBlue => &[111, 117, 153, 110],
+                model::Color::Green => &[114, 150, 157, 120],
+                model::Color::Red | model::Color::LightRed => &[203, 210, 167, 174],
+                model::Color::Brown => &[137, 173, 180],
+                model::Color::Magenta => &[176, 182, 213],
+                model::Color::Grey | model::Color::DarkGray | model::Color::Transparent => GREY,
+            },
             Kind::Code => &[214, 220, 209, 222, 215, 179],
             Kind::Foreign => &[111, 117, 153, 110],
             Kind::Assembly => &[116, 80, 152],
@@ -745,6 +760,10 @@ impl App {
         let label = label[..label.len().min(1)].to_uppercase() + label.get(1..).unwrap_or("");
         let mut lines = vec![Line::styled(format!(" {}", function.name), BAR)];
         lines.push(field("Kind", kind.into()));
+        if !state.profile.categories.is_empty() {
+            let category = state.view.func_category(&state.profile, func);
+            lines.push(field("Category", state.profile.category(category).name.clone()));
+        }
         if let Some(group) = &function.group {
             lines.push(field(&label, group.clone()));
         }

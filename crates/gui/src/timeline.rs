@@ -2,11 +2,12 @@
 //! one chooses what time to show.
 
 use crate::paint::{Label, SCROLL_BAR, area, line, polygon, scroll_bar};
-use crate::theme::{Category, ROW, Theme};
+use crate::theme::{ROW, Theme};
 use gpui::{App, Bounds, ContentMask, Corners, Hsla, Pixels, Point, Window, fill, point, px, size};
 use model::layout::activity_layers;
 use model::state::State;
 use model::text::{brief_length, brief_time, round_times};
+use model::{CategoryId, Color};
 use model::{MarkerKind, Profile};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -132,7 +133,7 @@ const LOOKS: [Look; 3] = [Look::Normal, Look::Faded, Look::Absent];
 struct Graph {
     key: GraphKey,
     /// From the bottom up, with the top of each layer in each pixel.
-    layers: Vec<(Category, Look, Vec<f32>)>,
+    layers: Vec<(Color, Look, Vec<f32>)>,
     /// Where there are samples, and whether they are highlighted.
     samples: Vec<(Range<usize>, bool)>,
     markers: Vec<Range<f32>>,
@@ -169,31 +170,31 @@ impl Graph {
     fn new(state: &State, track: &Track, key: GraphKey, below: Option<&[bool]>) -> Self {
         let (profile, view) = (&state.profile, &state.view);
         let thread = &profile.threads[track.thread];
-        let kinds: Vec<Category> = profile.funcs.iter().map(|f| Category::of(f.kind)).collect();
-        let layer = |category: Category, look: Look| category as usize * 3 + look as usize;
+        let layer = |category: CategoryId, look: Look| category as usize * 3 + look as usize;
         let of_sample = |i: usize| match view.node(thread.stacks[i]) {
             Some(node) => {
-                let category = kinds[view.func(node) as usize];
                 let faded = below.is_some_and(|below| !below[node as usize]);
-                layer(category, if faded { Look::Faded } else { Look::Normal })
+                layer(view.category(node), if faded { Look::Faded } else { Look::Normal })
             }
-            None if thread.stacks[i].is_some() => layer(Category::Grey, Look::Absent),
-            None => layer(Category::Grey, Look::Normal),
+            None if thread.stacks[i].is_some() => layer(0, Look::Absent),
+            None => layer(0, Look::Normal),
         };
         let bins = key.bins;
-        let count = Category::ALL.len() * 3;
+        let count = profile.category_count() * 3;
         let parts = activity_layers(profile, thread, &key.range, bins, count, of_sample);
         let mut layers = Vec::new();
         let mut top = vec![0f32; bins];
         for (i, mut part) in parts.into_iter().enumerate() {
-            if part.iter().all(|&share| share == 0.0) {
+            let color = profile.category((i / 3) as CategoryId).color;
+            // What waited, which isn't drawn.
+            if color == Color::Transparent || part.iter().all(|&share| share == 0.0) {
                 continue;
             }
             for radius in [3, 2, 2] {
                 blur(&mut part, radius);
             }
             top.iter_mut().zip(&part).for_each(|(top, share)| *top += share);
-            layers.push((Category::ALL[i / 3], LOOKS[i % 3], top.clone()));
+            layers.push((color, LOOKS[i % 3], top.clone()));
         }
 
         let scale = bins as f64 / (key.range.end - key.range.start);
@@ -597,7 +598,7 @@ impl Timeline {
             let color = match look {
                 Look::Normal => theme.category(*category, true),
                 Look::Faded => theme.category(*category, false),
-                Look::Absent => Hsla { a: 0.25, ..theme.category(Category::Grey, true) },
+                Look::Absent => Hsla { a: 0.25, ..theme.category(Color::Grey, true) },
             };
             let floor = |i: usize| below.map_or(0.0, |below| below[i]);
             let y = |level: f32| base - px(GRAPH * level.min(1.0));

@@ -51,6 +51,87 @@ pub enum Kind {
     Group,
 }
 
+impl Kind {
+    /// The category of code of this kind, in `Profile::category`.
+    pub fn category(self) -> CategoryId {
+        match self {
+            Kind::Unknown | Kind::Group => 0,
+            Kind::Code => 1,
+            Kind::Foreign => 2,
+            Kind::Gc => 3,
+            Kind::Assembly => 4,
+        }
+    }
+}
+
+/// An index of `Profile::category`.
+pub type CategoryId = u16;
+
+/// The colors of categories, as the Firefox Profiler names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Color {
+    #[default]
+    Grey,
+    DarkGray,
+    Yellow,
+    Orange,
+    Purple,
+    Blue,
+    LightBlue,
+    Green,
+    Red,
+    LightRed,
+    Brown,
+    Magenta,
+    /// For what is not drawn, as waiting.
+    Transparent,
+}
+
+impl Color {
+    pub fn named(name: &str) -> Self {
+        match name {
+            "darkgray" | "darkgrey" => Color::DarkGray,
+            "yellow" => Color::Yellow,
+            "orange" => Color::Orange,
+            "purple" => Color::Purple,
+            "blue" => Color::Blue,
+            "lightblue" => Color::LightBlue,
+            "green" => Color::Green,
+            "red" => Color::Red,
+            "lightred" => Color::LightRed,
+            "brown" => Color::Brown,
+            "magenta" => Color::Magenta,
+            "transparent" => Color::Transparent,
+            _ => Color::Grey,
+        }
+    }
+}
+
+/// What code was doing, as the profiler says.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Category {
+    pub name: String,
+    pub color: Color,
+    /// Whether it is waiting, which doesn't count as work.
+    pub idle: bool,
+}
+
+/// The categories of the kinds of code, which every profile has.
+fn kind_categories() -> &'static [Category] {
+    use std::sync::OnceLock;
+    static CATEGORIES: OnceLock<Vec<Category>> = OnceLock::new();
+    CATEGORIES.get_or_init(|| {
+        let category = |name: &str, color| Category { name: name.to_owned(), color, idle: false };
+        vec![
+            category("Unknown", Color::Grey),
+            category("Code", Color::Yellow),
+            category("Foreign code", Color::Purple),
+            category("GC", Color::Orange),
+            category("Assembly", Color::Blue),
+        ]
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Func {
     pub name: String,
@@ -81,6 +162,9 @@ pub struct Frame {
     /// The line that was running, or of the call to the next frame.
     pub line: Option<u32>,
     pub address: Option<u64>,
+    /// What it was doing, if the profiler says, or else by its function's
+    /// kind.
+    pub category: Option<CategoryId>,
 }
 
 /// Samples in order of time, if it is known. Each one stands for the time
@@ -222,6 +306,9 @@ pub struct Profile {
     /// What was counted, and how often, if the file has more than one thing.
     /// The samples are of the first one, unless the reader chose another.
     pub events: Vec<(String, usize)>,
+    /// Categories of code that the profiler has, after those of kinds: see
+    /// `category`.
+    pub categories: Vec<Category>,
     /// What groups of functions are, such as "library".
     pub group_label: String,
     /// What else there is to say about reading the file.
@@ -270,6 +357,47 @@ impl Profile {
             };
             thread.starts = (0..times.len()).map(start).collect();
         }
+    }
+
+    /// Category `id`: one of a kind of code, or of `categories`.
+    pub fn category(&self, id: CategoryId) -> &Category {
+        let kinds = kind_categories();
+        match (id as usize).checked_sub(kinds.len()) {
+            None => &kinds[id as usize],
+            Some(own) => &self.categories[own],
+        }
+    }
+
+    /// How many categories there are, with those of kinds.
+    pub fn category_count(&self) -> usize {
+        kind_categories().len() + self.categories.len()
+    }
+
+    /// The first id of the categories of the profiler.
+    pub fn own_categories() -> CategoryId {
+        kind_categories().len() as CategoryId
+    }
+
+    /// The category of a frame.
+    pub fn frame_category(&self, frame: FrameId) -> CategoryId {
+        let frame = &self.frames[frame as usize];
+        frame.category.unwrap_or_else(|| self.funcs[frame.func as usize].kind.category())
+    }
+
+    /// The category of a sample with `stack`, that of its innermost frame.
+    pub fn stack_category(&self, stack: StackId) -> CategoryId {
+        self.frame_category(self.stacks.get(stack).item)
+    }
+
+    /// Whether a sample with `stack` was of a thread that waited.
+    pub fn is_idle(&self, stack: Option<StackId>) -> bool {
+        stack.is_none_or(|stack| self.category(self.stack_category(stack)).idle)
+    }
+
+    /// The weight of the samples of `thread` that were working.
+    pub fn busy(&self, thread: &Thread) -> f64 {
+        let busy = |&i: &usize| !self.is_idle(thread.stacks[i]);
+        (0..thread.stacks.len()).filter(busy).map(|i| thread.weight(i)).sum()
     }
 
     /// What tells function `id` from others of the same name.

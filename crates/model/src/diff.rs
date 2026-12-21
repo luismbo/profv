@@ -6,7 +6,9 @@
 
 use crate::state::State;
 use crate::stats;
-use crate::{Frame, FrameId, Func, FuncId, Marker, Mode, NodeId, Profile, StackId, Thread, Unit};
+use crate::{
+    CategoryId, Frame, FrameId, Func, FuncId, Marker, Mode, NodeId, Profile, StackId, Thread, Unit,
+};
 use std::collections::HashMap;
 
 /// A function, or a node of the call tree, in both profiles or one of them.
@@ -188,6 +190,22 @@ pub fn merge(old: Profile, new: Profile) -> Profile {
                 }) as u32
             })
             .collect();
+        let own = Profile::own_categories();
+        let category_ids: Vec<CategoryId> = profile
+            .categories
+            .iter()
+            .map(|category| {
+                let found = merged.categories.iter().position(|c| c == category);
+                own + found.unwrap_or_else(|| {
+                    merged.categories.push(category.clone());
+                    merged.categories.len() - 1
+                }) as CategoryId
+            })
+            .collect();
+        let category = |id: CategoryId| match id.checked_sub(own) {
+            Some(i) => category_ids[i as usize],
+            None => id,
+        };
         let func_ids: Vec<FuncId> = profile
             .funcs
             .iter()
@@ -205,7 +223,8 @@ pub fn merge(old: Profile, new: Profile) -> Profile {
             .frames
             .iter()
             .map(|frame| {
-                let frame = Frame { func: func_ids[frame.func as usize], ..*frame };
+                let func = func_ids[frame.func as usize];
+                let frame = Frame { func, category: frame.category.map(category), ..*frame };
                 *frames.entry(frame).or_insert_with(|| {
                     merged.frames.push(frame);
                     (merged.frames.len() - 1) as FrameId

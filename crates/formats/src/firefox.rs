@@ -20,7 +20,10 @@
 
 use crate::builder::{Builder, bytes_text};
 use anyhow::{Context, Result, bail};
-use model::{Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, StackId, Thread, Unit};
+use model::{
+    CategoryId, Color, Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, StackId,
+    Thread, Unit,
+};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -63,6 +66,8 @@ struct Meta {
 #[derive(Deserialize)]
 struct Category {
     name: String,
+    #[serde(default)]
+    color: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -96,6 +101,9 @@ struct Field {
 struct Part {
     name: Option<String>,
     process_name: Option<String>,
+    /// The site of the pages of its process, as http://example.com.
+    #[serde(rename = "eTLD+1")]
+    site: Option<String>,
     pid: Option<Value>,
     tid: Option<Value>,
     samples: Samples,
@@ -203,6 +211,21 @@ fn string(strings: &[String], index: Option<i64>) -> Option<&str> {
     strings.get(usize::try_from(index?).ok()?).map(String::as_str)
 }
 
+/// The path in its repository of a file that Mozilla's symbol server names,
+/// as git:github.com/mozilla-firefox/firefox:dom/base/Element.cpp:REVISION,
+/// or s3:gecko-generated-sources:HASH/dist/include/X.h: for generated ones,
+/// or cargo:REGISTRY:CRATE-VERSION:src/lib.rs, or else `name` as it is.
+fn source_path(name: &str) -> String {
+    let parts: Vec<&str> = name.split(':').collect();
+    match parts[..] {
+        // Some are ../REVISION//library/std/src/lib.rs.
+        ["hg" | "git", _, path, _] => path.rsplit_once("//").map_or(path, |(_, p)| p).to_owned(),
+        ["s3", _, path, ""] => path.split_once('/').map_or(path, |(_, path)| path).to_owned(),
+        ["cargo", _, crate_, path] => format!("{crate_}/{path}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// The kinds of the categories in `meta`, if eprof wrote the profile.
 fn eprof_kinds(meta: &Meta) -> Option<Vec<Kind>> {
     let names: Vec<_> = meta.categories.iter().flatten().map(|c| c.name.as_str()).collect();
@@ -225,6 +248,11 @@ struct Origin<'a> {
     meta: &'a Meta,
     kinds: Option<Vec<Kind>>,
     has_scripts: bool,
+    /// The category of frames that have none, and whose callers have none,
+    /// if the profile's categories are used.
+    default_category: Option<CategoryId>,
+    /// How many categories the profile has.
+    categories: usize,
 }
 
 /// Maps the stacks of some tables to those of the profile, as needed.
@@ -234,6 +262,8 @@ struct Mapper<'a> {
     sources: Option<&'a Sources>,
     funcs: Vec<Option<FuncId>>,
     stacks: Vec<Option<StackId>>,
+    /// Of each stack, which frames without one take from their caller.
+    categories: Vec<Option<CategoryId>>,
 }
 
 fn is_script(funcs: &FuncTable, func: usize) -> bool {
@@ -252,6 +282,7 @@ impl<'a> Mapper<'a> {
             sources,
             funcs: vec![None; tables.func_table.name.len()],
             stacks: vec![None; stacks],
+            categories: vec![None; stacks],
         }
     }
 
@@ -296,7 +327,7 @@ impl<'a> Mapper<'a> {
             name: name.to_owned(),
             kind,
             group: string(self.strings, group).map(str::to_owned),
-            file: string(self.strings, file).filter(|f| !f.is_empty()).map(str::to_owned),
+            file: string(self.strings, file).filter(|f| !f.is_empty()).map(source_path),
             line: line.and_then(|line| u32::try_from(line).ok()),
             library: None,
         });
@@ -333,16 +364,26 @@ impl<'a> Mapper<'a> {
             next = self.prefix(id)?;
         }
         while let Some(id) = todo.pop() {
-            let prefix = self.prefix(id)?.and_then(|prefix| self.stacks[prefix]);
+            let prefix_index = self.prefix(id)?;
+            let prefix = prefix_index.and_then(|prefix| self.stacks[prefix]);
             let frame = self.tables.stack_table.as_ref().unwrap().frame[id];
             let func = self.func(builder, context, frame)?;
             let frames = &self.tables.frame_table;
             let line = flagged(&frames.line, &frames.flags, frame, 16);
             let address = flagged(&frames.address, &frames.flags, frame, 2);
+            let category = context.default_category.map(|default| {
+                let own = flagged(&frames.category, &frames.flags, frame, 4)
+                    .and_then(|category| CategoryId::try_from(category).ok())
+                    .filter(|&category| (category as usize) < context.categories)
+                    .map(|category| Profile::own_categories() + category);
+                own.or_else(|| self.categories[prefix_index?]).unwrap_or(default)
+            });
+            self.categories[id] = category;
             let frame = Frame {
                 func,
                 line: line.and_then(|line| u32::try_from(line).ok()),
                 address: address.and_then(|address| u64::try_from(address).ok()),
+                category,
             };
             self.stacks[id] = Some(builder.stack(prefix, frame));
         }
@@ -513,7 +554,8 @@ fn thread_names(threads: &[&Part]) -> Vec<String> {
         .zip(&pids)
         .map(|(thread, pid)| {
             let name = thread.name.as_deref().unwrap_or("?");
-            match thread.process_name.as_deref().filter(|process| !process.is_empty()) {
+            let site = thread.site.as_deref().filter(|site| !site.is_empty());
+            match site.or(thread.process_name.as_deref()).filter(|process| !process.is_empty()) {
                 _ if !many => name.to_owned(),
                 // It already says which one it is, as ours from perf do.
                 _ if id_text(&thread.tid).is_some_and(|id| name.ends_with(&format!(" {id}"))) => {
@@ -581,10 +623,20 @@ fn convert(root: &Root) -> Result<Profile> {
     let shares_stacks = shared.is_some_and(|shared| shared.stack_table.is_some());
     let scripts =
         |part: &Part| (0..part.func_table.name.len()).any(|func| is_script(&part.func_table, func));
+    let kinds = eprof_kinds(meta);
+    let categories = meta.categories.as_deref().unwrap_or(&[]);
+    // Those of eprof are kinds. The Firefox Profiler gives frames without a
+    // category, and without callers that have one, the first grey one.
+    let default_category = (kinds.is_none() && !categories.is_empty()).then(|| {
+        let grey = categories.iter().position(|c| c.color.as_deref() == Some("grey"));
+        Profile::own_categories() + grey.unwrap_or(0) as CategoryId
+    });
     let context = Origin {
         meta,
-        kinds: eprof_kinds(meta),
+        kinds,
         has_scripts: shared.into_iter().chain(threads.iter().copied()).any(scripts),
+        default_category,
+        categories: categories.len(),
     };
     let by_eprof = context.kinds.is_some();
     let schemas: HashMap<&str, &Schema> =
@@ -692,6 +744,16 @@ fn convert(root: &Root) -> Result<Profile> {
     }
 
     let profile = &mut builder.profile;
+    if default_category.is_some() {
+        profile.categories = categories
+            .iter()
+            .map(|category| model::Category {
+                name: category.name.clone(),
+                color: Color::named(category.color.as_deref().unwrap_or("")),
+                idle: category.name == "Idle",
+            })
+            .collect();
+    }
     profile.format = "Firefox Profiler";
     profile.product = meta.product.clone();
     profile.unit = unit.unwrap_or_default();
@@ -837,6 +899,63 @@ mod tests {
             ]
         );
         assert_eq!((new.start_time, new.interval), (Some(1000500.0), Some(1.0)));
+    }
+
+    #[test]
+    fn categories() {
+        let names = |profile: &Profile| -> Vec<String> {
+            let thread = &profile.threads[0];
+            let stacks = thread.stacks.iter().flatten();
+            stacks.map(|&s| profile.category(profile.stack_category(s)).name.clone()).collect()
+        };
+        // work2 is called by start.
+        assert_eq!(names(&read_ok(NEW)), ["Other", "Kernel", "Kernel"]);
+        // Frames without one have their caller's.
+        let flags = r#""flags": [4, 4, 0]},"#;
+        let callers = read_ok(&NEW.replace(flags, r#""flags": [4, 0, 0]},"#));
+        assert_eq!(names(&callers), ["Kernel", "Kernel", "Kernel"]);
+        // Or the first grey one.
+        let none = read_ok(&NEW.replace(flags, r#""flags": [0, 0, 0]},"#));
+        assert_eq!(names(&none), ["Other", "Other", "Other"]);
+        assert_eq!(none.category(none.stack_category(0)).color, Color::Grey);
+        // Samples of Idle don't count as work.
+        let idle = NEW.replace(
+            r#"{"name": "Kernel", "color": "orange"}"#,
+            r#"{"name": "Idle", "color": "transparent"}"#,
+        );
+        let idle = read_ok(&idle);
+        assert_eq!(idle.threads[0].total(), 3.0);
+        assert_eq!(idle.busy(&idle.threads[0]), 1.0);
+    }
+
+    #[test]
+    fn sites_and_sources() {
+        let profile = read_ok(&NEW.replace(
+            r#""processName": "app","#,
+            r#""processName": "app", "eTLD+1": "https://x.org","#,
+        ));
+        assert_eq!(profile.threads[0].name, "main (https://x.org 10)");
+        assert_eq!(
+            [
+                "git:github.com/mozilla-firefox/firefox:dom/base/Element.cpp:33b3",
+                "hg:hg.mozilla.org/mozilla-central:widget/cocoa/nsAppShell.mm:997f",
+                "git:github.com/rust-lang/rust:../88f1//library/std/src/thread.rs:88f1",
+                "s3:gecko-generated-sources:a5d3/ipc/ipdl/PBackgroundChild.cpp:",
+                "cargo:github.com-1ecc6299db9ec823:tokio-1.6.1:src/runtime/task/mod.rs",
+                "/src/app.c",
+                "https://x.org/a.js",
+            ]
+            .map(source_path),
+            [
+                "dom/base/Element.cpp",
+                "widget/cocoa/nsAppShell.mm",
+                "library/std/src/thread.rs",
+                "ipc/ipdl/PBackgroundChild.cpp",
+                "tokio-1.6.1/src/runtime/task/mod.rs",
+                "/src/app.c",
+                "https://x.org/a.js",
+            ]
+        );
     }
 
     #[test]

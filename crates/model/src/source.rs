@@ -168,8 +168,12 @@ mod tests {
         for name in ["f", "g"] {
             p.funcs.push(Func { name: name.into(), file: Some("x.c".into()), ..Func::default() });
         }
-        let frame =
-            |func, line| Frame { func, line: Some(line), address: Some(u64::from(line) * 16) };
+        let frame = |func, line| Frame {
+            func,
+            line: Some(line),
+            address: Some(u64::from(line) * 16),
+            category: None,
+        };
         p.frames = vec![frame(0, 2), frame(0, 3), frame(1, 10), frame(0, 5)];
         let stacks = [vec![0, 2], vec![1, 2], vec![1, 1, 2], vec![3], vec![3]];
         let mut thread = Thread::default();

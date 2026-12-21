@@ -81,6 +81,10 @@ pub struct Samples {
         allow_hyphen_values = true
     )]
     pub range: Option<String>,
+    /// Count samples of threads that were waiting, where the profiler tells
+    /// them apart, as Firefox's does
+    #[arg(long, help_heading = "Samples")]
+    pub idle: bool,
 }
 
 /// Options that rewrite stacks, applied in the order given.

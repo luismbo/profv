@@ -3,7 +3,7 @@
 
 use crate::markers::{Spots, colors, merge_thin, names_of, paint_spots, place_lane};
 use crate::paint::area;
-use crate::theme::{Category, ROW, Theme};
+use crate::theme::{ROW, Theme};
 use crate::timeline::{LABELS, MARGIN};
 use crate::viewer::{Drag, Tab, Viewer, scroll_delta};
 use gpui::{
@@ -11,6 +11,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, ScrollEvent, SharedString, TextAlign, TextRun, Window, canvas,
     div, fill, point, prelude::*, px,
 };
+use model::Color;
 use model::commands::Command;
 use model::flame::FlameGraph;
 use model::markers::{self, Lane};
@@ -73,7 +74,7 @@ pub struct Drawn {
     /// Pixels of the screen from the left side.
     columns: Range<usize>,
     func: FuncId,
-    category: Category,
+    category: Color,
     highlighted: bool,
 }
 
@@ -236,7 +237,7 @@ impl Boxes {
     /// `columns`, pixels of the screen from the left side.
     pub fn add(
         &mut self,
-        profile: &Profile,
+        category: Color,
         depth: usize,
         top: Pixels,
         columns: Range<usize>,
@@ -244,7 +245,6 @@ impl Boxes {
         func: FuncId,
     ) {
         let scale = self.scale;
-        let category = Category::of(profile.funcs[func as usize].kind);
         let hovered =
             self.mouse.is_some_and(|(row, column)| row == depth && columns.contains(&column));
         let highlighted = hovered || Some(node) == self.selected;
@@ -503,8 +503,8 @@ impl Viewer {
         let mut boxes = Boxes::new(bounds, scale, mouse, selected);
         let (profile, view) = (&self.state.profile, &self.state.view);
         let mut draw = |graphs: &Graphs, depth: usize, columns: Range<usize>, node: NodeId| {
-            let func = view.func(node);
-            boxes.add(profile, depth, graphs.top(tab, depth), columns, node, func);
+            let (func, color) = (view.func(node), profile.category(view.category(node)).color);
+            boxes.add(color, depth, graphs.top(tab, depth), columns, node, func);
         };
         if tab == Tab::FlameGraph {
             for depth in depths {
