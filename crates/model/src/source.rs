@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn listings() {
-        let folder = std::env::temp_dir().join(format!("prof-source-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("profv-source-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("x.c"), "1\n2\n3\n4\n").unwrap();
         let p = profile();

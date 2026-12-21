@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>profv: explore profiles, in a window, a terminal or a script</title>
+<meta name="description" content="A fast, native viewer of CPU and memory profiles, with call trees, flame graphs, stack charts and timelines, in a window, the terminal, or text reports.">
+<meta property="og:title" content="profv: explore profiles, in a window, a terminal or a script">
+<meta property="og:image" content="https://luismbo.github.io/profv/images/stack-markers.png">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <nav>
+    <b>profv</b>
+    <span><a href="https://github.com/luismbo/profv/releases/latest">Download</a> <a href="https://github.com/luismbo/profv">Source</a></span>
+  </nav>
+  <h1>Explore profiles, in a window, a terminal or a script</h1>
+  <p>profv shows where a program spends its time and memory, as call trees,
+  flame graphs, stack charts and timelines. Its window is modeled on the
+  <a href="https://profiler.firefox.com">Firefox Profiler</a>, but it is a
+  native program: no browser, and quick with large profiles. The same views
+  are in the terminal, and its reports are text or JSON, for scripts and
+  agents.</p>
+  <figure class="hero">
+    <img style="display:block" src="images/stack-markers.png" width="1280" height="800"
+         alt="A stack chart of the main thread, with the phases that the program marked above it, under a timeline of three threads.">
+  </figure>
+</header>
+
+<main>
+  <h2>The views</h2>
+  <p>They all show the same samples. Select a time range, filter by name, or
+  focus on, merge or drop a function, and every view follows.</p>
+  <div class="views">
+    <figure>
+      <img loading="lazy" src="images/start.png" width="1280" height="800"
+           alt="Call tree with total and self samples, and a sidebar with the categories of the selected function.">
+      <figcaption><h3>Call tree</h3>
+      <p>Top-down, or inverted to start from the functions that take the time.</p></figcaption>
+    </figure>
+    <figure>
+      <img loading="lazy" src="images/flame.png" width="1280" height="800"
+           alt="Flame graph of one thread.">
+      <figcaption><h3>Flame graph</h3>
+      <p>Where the time went, by stack, with the selected call shared with the call tree.</p></figcaption>
+    </figure>
+    <figure>
+      <img loading="lazy" src="images/functions.png" width="1280" height="800"
+           alt="List of functions, with the callers and callees of the selected one.">
+      <figcaption><h3>Functions</h3>
+      <p>A sortable list, with the callers and callees of the one selected.</p></figcaption>
+    </figure>
+    <figure>
+      <img loading="lazy" src="images/markers.png" width="1280" height="800"
+           alt="Chart of markers by thread over time.">
+      <figcaption><h3>Markers</h3>
+      <p>Garbage collections, traced calls and other events, in a chart or a
+      table.</p></figcaption>
+    </figure>
+  </div>
+  <p style="margin-top:28px">It also shows the source of a function, and its
+  machine code, with the samples of each line and instruction, and compares
+  two profiles, such as before and after a change.</p>
+
+  <h2>In the terminal</h2>
+  <p><code>profv tui FILE</code> has the same views, from the keyboard or the
+  mouse. <kbd>?</kbd> shows a menu of what you can do, as Emacs’s transient
+  menus do.</p>
+  <div class="shots">
+<pre class="term" aria-label="The call tree of the demo profile in the terminal, under a timeline of its threads.">
+<!-- tui.html -->
+</pre>
+<pre class="term" aria-label="The menu of commands in the terminal.">
+<!-- tui-menu.html -->
+</pre>
+  </div>
+
+  <h2>In a script</h2>
+  <p>Reports are text, like those of perf, or JSON with <code>--json</code>,
+  for programs and agents that ask about a profile.</p>
+  <pre>$ profv info demo.eprof
+<!-- info.txt --></pre>
+  <pre>$ profv report demo.eprof -n 8
+<!-- report.txt --></pre>
+  <pre>$ profv callers demo.eprof SPROF-DEMO::FIB
+<!-- callers.txt --></pre>
+  <p>There are reports of the call tree, of where in its source or machine
+  code a function spent its samples, of markers, and of the differences
+  between two profiles. <code>profv web</code> opens a profile in the
+  Firefox Profiler, and <code>profv export</code> writes it for other
+  programs.</p>
+
+  <h2>What it opens</h2>
+  <table>
+    <tr><th>Linux <code>perf</code></th><td><code>perf.data</code>, named with the binaries that ran, and the output of <code>perf script</code></td></tr>
+    <tr><th>Firefox Profiler</th><td>Profiles of Firefox, samply and others that it can save</td></tr>
+    <tr><th>pprof</th><td>Go’s profiles and others in its format</td></tr>
+    <tr><th>Chrome and Node.js</th><td>CPU profiles and Trace Event files</td></tr>
+    <tr><th>speedscope</th><td>Its own files, which py-spy, rbspy and others also write</td></tr>
+    <tr><th>eprof</th><td>Profiles that <a href="https://luismbo.github.io/eprof">eprof</a> saves, of Emacs and SBCL</td></tr>
+    <tr><th>Folded stacks</th><td>The input of <code>flamegraph.pl</code> and similar tools</td></tr>
+  </table>
+  <p style="margin-top:20px">They may be compressed with gzip.</p>
+
+  <h2>Try it</h2>
+  <p>Download it for Linux, macOS or Windows from the
+  <a href="https://github.com/luismbo/profv/releases/latest">latest release</a>,
+  or build it with Rust:</p>
+  <pre>cargo install --locked --git https://github.com/luismbo/profv profv profv-gui</pre>
+  <p>Then open the profile shown on this page, which is in the repository as
+  <a href="demo.eprof"><code>demo/demo.eprof</code></a>:</p>
+  <pre>profv gui demo.eprof
+profv tui demo.eprof
+profv report demo.eprof</pre>
+</main>
+
+<footer>profv is free software, under the MIT license. It is modeled on the
+Firefox Profiler, and its window is drawn with
+<a href="https://github.com/zed-industries/zed/tree/main/crates/gpui">GPUI</a>, Zed’s framework.</footer>
+</body>
+</html>

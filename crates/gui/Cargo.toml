@@ -1,9 +1,10 @@
 [package]
-name = "gui"
+name = "profv-gui"
 description = "Native GUI for exploring profiles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -12,15 +13,23 @@ gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 formats = { path = "../formats" }
 model = { path = "../model" }
 
+# Without Xcode's Metal compiler, which runners and users may not have.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }
 gpui_platform = { version = "=0.3.0", features = ["test-support"] }
 gpui_renderer_wgpu = "=0.3.0"
 
+[lib]
+name = "gui"
+path = "src/lib.rs"
+
 [[bin]]
-name = "prof-gui"
+name = "profv-gui"
 path = "src/main.rs"
 
 [[bin]]
-name = "gui-bench"
+name = "profv-bench"
 path = "src/bench.rs"

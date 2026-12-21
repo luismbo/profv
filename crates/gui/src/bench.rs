@@ -1,6 +1,6 @@
 //! Measures how fast the window of a profile is, by using it.
 //!
-//! Usage: gui-bench FILE
+//! Usage: profv-bench FILE
 
 use gpui::{
     App, Entity, InputEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -183,7 +183,7 @@ impl Bench {
 
 fn main() {
     let Some(file) = std::env::args_os().nth(1) else {
-        eprintln!("Usage: gui-bench FILE");
+        eprintln!("Usage: profv-bench FILE");
         std::process::exit(2);
     };
     let started = Instant::now();

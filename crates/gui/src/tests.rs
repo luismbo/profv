@@ -913,7 +913,7 @@ fn comparisons() {
 
 #[test]
 fn source() {
-    let folder = std::env::temp_dir().join(format!("prof-gui-source-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("profv-gui-source-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("a.c"), "void a() {\n  b();\n}\n").unwrap();
     let mut p = profile();

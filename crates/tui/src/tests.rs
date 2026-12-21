@@ -818,7 +818,7 @@ fn describe_copy_and_view_source() {
 
 #[test]
 fn export() {
-    let directory = std::env::temp_dir().join(format!("prof-tui-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("profv-tui-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("x.folded");
     let typed = |app: &mut App, text: &str| text.chars().for_each(|c| app.key(&c.to_string()));
@@ -890,4 +890,122 @@ fn timed_comparison() {
     assert_eq!(row("New: main").matches('▇').count(), 57);
     assert_eq!(row("Comparison").matches('▇').count(), 95);
     assert!(lines[0].contains("thread \"Comparison\", before to after"), "{}", lines[0]);
+}
+
+/// The color of `color` on a dark terminal, or `None` for its default.
+fn css_color(color: ratatui::style::Color) -> Option<String> {
+    use ratatui::style::Color;
+    const NAMED: [&str; 16] = [
+        "#1c1c1c", "#d54e53", "#8fb14b", "#e0b040", "#5f8fd7", "#b48ead", "#56b6c2", "#c8c8c8",
+        "#6c6c6c", "#ff6e6e", "#a9d36b", "#ffd36b", "#82aaff", "#d7a6e8", "#7fdbe6", "#ffffff",
+    ];
+    let indexed = |i: u8| -> String {
+        match i {
+            0..=15 => NAMED[i as usize].to_owned(),
+            16..=231 => {
+                let level = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
+                let i = i - 16;
+                format!("#{:02x}{:02x}{:02x}", level(i / 36), level(i / 6 % 6), level(i % 6))
+            }
+            _ => {
+                let gray = 8 + (i - 232) * 10;
+                format!("#{gray:02x}{gray:02x}{gray:02x}")
+            }
+        }
+    };
+    let named = |i: u8| Some(indexed(i));
+    match color {
+        Color::Reset => None,
+        Color::Black => named(0),
+        Color::Red => named(1),
+        Color::Green => named(2),
+        Color::Yellow => named(3),
+        Color::Blue => named(4),
+        Color::Magenta => named(5),
+        Color::Cyan => named(6),
+        Color::Gray => named(7),
+        Color::DarkGray => named(8),
+        Color::LightRed => named(9),
+        Color::LightGreen => named(10),
+        Color::LightYellow => named(11),
+        Color::LightBlue => named(12),
+        Color::LightMagenta => named(13),
+        Color::LightCyan => named(14),
+        Color::White => named(15),
+        Color::Indexed(i) => named(i),
+        Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+    }
+}
+
+/// The screen as HTML, in spans of the same style, for the web page.
+fn screen_html(app: &mut App, width: u16, height: u16) -> String {
+    use ratatui::style::Modifier;
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let (foreground, background) = ("#d0d0d0", "#1c1c1c");
+    let mut html = String::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            let cell = &buffer[(x, y)];
+            let style = (cell.fg, cell.bg, cell.modifier);
+            let mut text = String::new();
+            while x < width && {
+                let c = &buffer[(x, y)];
+                (c.fg, c.bg, c.modifier) == style
+            } {
+                text.push_str(buffer[(x, y)].symbol());
+                x += 1;
+            }
+            let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let mut fg = css_color(style.0).unwrap_or(foreground.into());
+            let mut bg = css_color(style.1);
+            if style.2.contains(Modifier::REVERSED) {
+                let old = fg;
+                fg = bg.unwrap_or(background.into());
+                bg = Some(old);
+            }
+            let mut css = Vec::new();
+            if fg != foreground {
+                css.push(format!("color:{fg}"));
+            }
+            if let Some(bg) = bg {
+                css.push(format!("background:{bg}"));
+            }
+            if style.2.contains(Modifier::BOLD) {
+                css.push("font-weight:bold".into());
+            }
+            if style.2.contains(Modifier::DIM) {
+                css.push("opacity:.6".into());
+            }
+            if css.is_empty() {
+                html.push_str(&text);
+            } else {
+                html.push_str(&format!("<span style=\"{}\">{text}</span>", css.join(";")));
+            }
+        }
+        html.push('\n');
+    }
+    html
+}
+
+/// Screens of the profile `PROFILE`, as HTML in the folder `PICTURES`.
+#[test]
+fn pictures() {
+    let (Some(directory), Some(file)) = (std::env::var_os("PICTURES"), std::env::var_os("PROFILE"))
+    else {
+        return;
+    };
+    let directory = std::path::Path::new(&directory);
+    let profile =
+        formats::read_file(std::path::Path::new(&file), &formats::Options::default()).unwrap();
+    let selection = Selection::first(&profile);
+    let mut app = App::new(State::new(profile, selection, ViewOptions::default()));
+    let save = |app: &mut App, name: &str| {
+        std::fs::write(directory.join(name), screen_html(app, 128, 30)).unwrap();
+    };
+    save(&mut app, "tui.html");
+    press(&mut app, "?");
+    save(&mut app, "tui-menu.html");
 }

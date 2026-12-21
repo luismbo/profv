@@ -15,7 +15,7 @@ impl File {
     fn ending(contents: &str, end: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("prof-test-{}-{n}{end}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("profv-test-{}-{n}{end}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         File(path)
     }
@@ -24,7 +24,7 @@ impl File {
     fn run(&self, command: &str) -> anyhow::Result<String> {
         let mut words: Vec<_> = command.split(' ').map(str::to_owned).collect();
         words.insert(1, self.0.to_str().unwrap().to_owned());
-        words.insert(0, "prof".to_owned());
+        words.insert(0, "profv".to_owned());
         run(words)
     }
 

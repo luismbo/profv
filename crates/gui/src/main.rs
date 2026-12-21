@@ -1,6 +1,6 @@
 //! A window to explore a profile, alike the Firefox Profiler.
 //!
-//! Usage: prof-gui [--event NAME] FILE [NEW]
+//! Usage: profv-gui [--event NAME] FILE [NEW]
 //!
 //! With two files, it compares them, as before and after a change.
 
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: prof-gui [--event NAME] FILE [NEW]";
+const USAGE: &str = "Usage: profv-gui [--event NAME] FILE [NEW]";
 
 struct Arguments {
     file: PathBuf,
@@ -109,7 +109,7 @@ fn main() -> ExitCode {
                 title: Some(title.clone().into()),
                 ..TitlebarOptions::default()
             }),
-            app_id: Some("prof".into()),
+            app_id: Some("profv".into()),
             ..WindowOptions::default()
         };
         let window = cx.open_window(options, move |window, cx| {

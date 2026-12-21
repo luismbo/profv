@@ -959,18 +959,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "formats",
- "model",
- "serde_json",
- "tui",
-]
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2551,17 +2539,6 @@ dependencies = [
  "log",
  "rustc-hash 2.1.5",
  "which",
-]
-
-[[package]]
-name = "gui"
-version = "0.1.0"
-dependencies = [
- "formats",
- "gpui",
- "gpui_platform",
- "gpui_renderer_wgpu",
- "model",
 ]
 
 [[package]]
@@ -4508,6 +4485,29 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "profv"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "formats",
+ "model",
+ "serde_json",
+ "tui",
+]
+
+[[package]]
+name = "profv-gui"
+version = "0.1.0"
+dependencies = [
+ "formats",
+ "gpui",
+ "gpui_platform",
+ "gpui_renderer_wgpu",
+ "model",
 ]
 
 [[package]]

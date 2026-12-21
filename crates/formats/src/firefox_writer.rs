@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn files() {
-        let directory = std::env::temp_dir().join(format!("prof-write-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("profv-write-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
         let path = |name: &str| directory.join(name);
         let mut state = state(profile());

@@ -77,7 +77,7 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
 /// Start the GUI, which is another program so that this one needs no graphics
 /// libraries. It should be next to this one, or else in the PATH.
 fn start_gui(options: &Gui) -> Result<()> {
-    let name = format!("prof-gui{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("profv-gui{}", std::env::consts::EXE_SUFFIX);
     let here = std::env::current_exe().ok().map(|path| path.with_file_name(&name));
     let program = here.filter(|path| path.exists()).unwrap_or(name.into());
     let mut command = std::process::Command::new(&program);

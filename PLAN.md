@@ -19,15 +19,24 @@ It shows profiles that other programs record. It does not record them.
 | GUI | GPUI, native. No browser, web view or bundled Firefox Profiler |
 | Binaries | The GUI is separate, so the CLI and TUI don't load graphics libraries |
 
-### Open
+### Name and license
 
-- **Name.** `xprof` is OpenXLA's profiler, which installs a command of that
-  name. `vprof` is a Python profiler. `viprof`, `profscope`, `callscope`,
-  `proflens` and `profview` were unused on crates.io, npm and PyPI on
-  2026-12-20. Until we choose, crates have generic names (`model`, `formats`,
-  `cli`, `tui`, `gui`), and the command is `prof`.
-- **License.** GPL-3.0-or-later for now, as eprof. Code translated from the
-  Firefox Profiler stays under MPL-2.0, which is compatible.
+- **Name.** profv (a profile viewer). `xprof` is OpenXLA's profiler and
+  `vprof` a Python profiler. The commands are `profv` and `profv-gui`; the
+  crates that users don't run keep generic names (`model`, `formats`, `tui`).
+- **License.** MIT. No code is translated from the Firefox Profiler, whose
+  MPL-2.0 would apply to such files only.
+
+### Releases and site
+
+- CI (`.github/workflows/test.yml`) checks formatting, Clippy and the tests
+  on Linux, and that it builds on macOS and Windows.
+- Pushing a tag `vX.Y.Z` makes a GitHub release (`release.yml`) with
+  `profv` and `profv-gui` for Linux (x86-64, ARM64), macOS (ARM64, x86-64)
+  and Windows (x86-64).
+- The web page (`site/`, `site.yml`) is built on each push to main, with
+  pictures that the GUI draws off-screen, the TUI as HTML and the CLI's
+  reports, all of the demo profile, and published on GitHub Pages.
 
 ## Design
 
@@ -161,7 +170,7 @@ pinned, and code that uses it stays in the `gui` crate.
    marker table has a sidebar with the marker selected; the sidebar's left
    side can be dragged to change its width. Still to do: trying it all on a
    real screen.
-   `gui-bench FILE` replaces the prototype: it uses the window and times it. In
+   `profv-bench FILE` replaces the prototype: it uses the window and times it. In
    a virtual KWin, with 1,000,000 samples, frames take 16.5 ms (median) while
    selecting time, and 21 ms when moving in the tree, as that draws the graph
    of the thread again. Hovering the flame graph, the stack chart or the marker
