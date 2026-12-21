@@ -10,9 +10,11 @@ mod firefox;
 mod firefox_writer;
 mod folded;
 mod perf;
+mod perf_data;
 mod pprof;
 mod sexp;
 mod speedscope;
+mod symbols;
 mod write;
 
 pub use firefox_writer::json as firefox_json;
@@ -51,8 +53,8 @@ pub fn read(path: &Path, mut bytes: Vec<u8>, options: &Options) -> Result<Profil
             .context("can't decompress it")?;
         bytes = plain;
     }
-    if bytes.starts_with(b"PERFILE2") {
-        bail!("this is perf's own format: open the output of `perf script -i FILE` instead");
+    if let Some(profile) = perf_data::read(&bytes, options)? {
+        return Ok(profile);
     }
     if let Some(profile) = pprof::read(&bytes, options)? {
         return Ok(profile);
@@ -77,7 +79,7 @@ pub fn read(path: &Path, mut bytes: Vec<u8>, options: &Options) -> Result<Profil
                             None => bail!(
                                 "unknown format: this reads profiles of the Firefox Profiler \
                                  and samply, speedscope, Chrome and Node, pprof, .eprof files, \
-                                 the output of `perf script`, and folded stacks"
+                                 perf.data and the output of `perf script`, and folded stacks"
                             ),
                         },
                     },

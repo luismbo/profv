@@ -181,8 +181,7 @@ pinned, and code that uses it stays in the `gui` crate.
    when there are no samples, and files cut short), pprof (decoded by hand,
    without dependencies; each sample type is an event; Go packages as groups),
    and text in UTF-16. All of speedscope's sample files of these formats read,
-   as do Go's own CPU and heap profiles. Not read: `perf.data` itself (use
-   `perf script`), Instruments, callgrind, stackprof, V8 logs, JFR, Safari
+   as do Go's own CPU and heap profiles. Not read: Instruments, callgrind, stackprof, V8 logs, JFR, Safari
    and Firefox's own format. `diff OLD NEW` lists functions by how much
    their share of each profile changed, or with `--absolute` their amounts,
    with the options of other reports applied to both; functions are the same
@@ -208,10 +207,23 @@ pinned, and code that uses it stays in the `gui` crate.
    GUI, `v` or a double click on a function opens it below the call tree or
    function list, as the Firefox Profiler does. Source files are also looked
    for next to the profile. Still to do: disassembly.
+   `perf.data` is read too, from files or `perf record -o -`, with its
+   records put in order of time first, as perf writes them in rounds.
+   Addresses are named from the binaries that ran, with `object` and
+   `addr2line`: their symbol tables, and DWARF for inlined functions and
+   lines, also in separate files found by build id (/usr/lib/debug,
+   ~/.debug) and compressed with zlib, as Go's are; binaries that changed
+   since are not used. The kernel's functions come from /proc/kallsyms when
+   it is the kernel that ran, and JIT compilers' from /tmp/perf-PID.map.
+   Names are demangled for C++ and Rust. Each sample counts as one, as with
+   `perf script`. Not read: records compressed with `perf record -z`
+   (zstd), `--call-graph dwarf` stacks, which need unwinding, and
+   big-endian files.
 
 ## Risks
 
 - Old versions of the Firefox Profiler's format: its web page upgrades them,
   but we must read them ourselves.
-- Symbols for `perf.data`, which is why `perf script` comes first.
+- Symbols for `perf.data`: binaries may be gone or changed, and those
+  without frame pointers need `--call-graph dwarf` and unwinding.
 - The GUI is the largest part of the project.

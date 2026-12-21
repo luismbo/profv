@@ -54,7 +54,7 @@ static MODIFIERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r":[ukhGHpPSDIeW
 /// `event` without what does not change what it counts: the kind of core, as
 /// hybrid processors have an event for each, and modifiers such as those for
 /// precision.
-fn event_name(event: &str) -> String {
+pub(crate) fn event_name(event: &str) -> String {
     let name = HYBRID.replace(event, "$1");
     MODIFIERS.replace(&name, "").into_owned()
 }
