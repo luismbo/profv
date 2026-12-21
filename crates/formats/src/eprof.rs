@@ -4,7 +4,10 @@ use crate::builder::{Builder, unique};
 use crate::sexp::{self, Value, has_property, property};
 use anyhow::{Result, bail, ensure};
 use model::text::bytes_text;
-use model::{Frame, Func, Kind, Marker, MarkerKind, Mode, Profile, Thread, Unit};
+use model::{
+    Color, Counter, CounterKind, CounterUnit, Frame, Func, Kind, Marker, MarkerKind, Mode, Profile,
+    Thread, Unit,
+};
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -73,6 +76,63 @@ fn markers(list: &Value, thread: Option<usize>, origin: f64) -> Result<Vec<Marke
         });
     }
     Ok(markers)
+}
+
+/// The counters in `list`, with `main` the thread of those without one, of
+/// `threads`.
+fn counters(list: &Value, main: usize, threads: usize, origin: f64) -> Result<Vec<Counter>> {
+    let mut counters = Vec::new();
+    for value in list.list() {
+        let properties = value.list();
+        let thread = match property(properties, "thread") {
+            Value::Nil => Some(main),
+            thread => thread.natural().filter(|&t| t < threads),
+        };
+        let Some(thread) = thread else { bail!("{value:?} is not a counter") };
+        let kind = match property(properties, "kind").keyword() {
+            Some("rate") => CounterKind::Rate,
+            _ => CounterKind::Accumulated,
+        };
+        let unit = match property(properties, "unit").keyword() {
+            Some("bytes") => CounterUnit::Bytes,
+            Some("percent") => CounterUnit::Percent,
+            _ => CounterUnit::Number,
+        };
+        // As the Firefox Profiler draws memory, without a color.
+        let color = match (kind, unit) {
+            (CounterKind::Accumulated, CounterUnit::Bytes) => "orange",
+            _ => "grey",
+        };
+        let mut samples = Vec::new();
+        for sample in property(properties, "samples").list() {
+            let item = |i| sample.list().get(i).unwrap_or(&Value::Nil);
+            let (Some(time), Some(count)) = (item(0).number(), item(1).number()) else {
+                bail!("{sample:?} is not a sample of a counter");
+            };
+            ensure!(
+                *item(2) == Value::Nil || item(2).number().is_some(),
+                "{sample:?} is not a sample of a counter"
+            );
+            samples.push((time - origin, count, item(2).number()));
+        }
+        if samples.is_empty() {
+            continue;
+        }
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let numbers = samples.iter().map(|s| s.2).collect::<Option<Vec<_>>>();
+        counters.push(Counter {
+            name: text(property(properties, "name")).unwrap_or_else(|| "Counter".to_owned()),
+            description: text(property(properties, "description")),
+            thread,
+            kind,
+            unit,
+            color: Color::named(property(properties, "color").string().unwrap_or(color)),
+            times: samples.iter().map(|s| s.0).collect(),
+            counts: samples.iter().map(|s| s.1).collect(),
+            numbers,
+        });
+    }
+    Ok(counters)
 }
 
 struct Sample {
@@ -199,6 +259,10 @@ fn parse(path: &Path, data: &[Value]) -> Result<Profile> {
     }
     if timed {
         builder.profile.markers.extend(markers(property(data, "markers"), None, origin)?);
+        // Those of the process go with its main thread, if known.
+        let main = threads.iter().position(|t| *property(t.list(), "main") == Value::True);
+        let list = property(data, "counters");
+        builder.profile.counters = counters(list, main.unwrap_or(0), threads.len(), origin)?;
     }
 
     let profile = &mut builder.profile;
@@ -247,7 +311,12 @@ mod tests {
              ("FOO" :GROUP NIL :KIND :ODD))
  :STACKS ((0 NIL 14) (1 0 31) (0 NIL 15) (1 2 33) (2 0) (3 NIL))
  :MARKERS ((:GC "GC" 5 6.0f0 :THREAD "finalizer" :GENERATION 1))
- :THREADS ((:NAME "main"
+ :COUNTERS ((:NAME "Memory" :KIND :ACCUMULATED :UNIT :BYTES
+             :SAMPLES ((20 -512) (10 4096)))
+            (:NAME "Allocation" :DESCRIPTION "Bytes, per second" :KIND :RATE
+             :UNIT :BYTES :THREAD 1 :COLOR "blue" :SAMPLES ((10 4096 2) (20 0 0)))
+            (:NAME "Empty"))
+ :THREADS ((:NAME "main" :MAIN T
             :SAMPLES ((3 20.0 1/5) (1 1.0d+1 0.1d0) (4 30 3.0D-1 2))
             :MARKERS ((:USER "phase" 2.0004 NIL :DETAILS "one")
                       (:GC "GC" 25 26)))
@@ -292,6 +361,27 @@ mod tests {
         );
         assert!(profile.records_markers);
         assert_eq!(profile.range, 0.0..30.0);
+        let memory = Counter {
+            name: "Memory".into(),
+            kind: CounterKind::Accumulated,
+            unit: CounterUnit::Bytes,
+            color: Color::Orange,
+            times: vec![10.0, 20.0],
+            counts: vec![4096.0, -512.0],
+            ..Counter::default()
+        };
+        let allocation = Counter {
+            name: "Allocation".into(),
+            description: Some("Bytes, per second".into()),
+            thread: 1,
+            kind: CounterKind::Rate,
+            unit: CounterUnit::Bytes,
+            color: Color::Blue,
+            times: vec![10.0, 20.0],
+            counts: vec![4096.0, 0.0],
+            numbers: Some(vec![2.0, 0.0]),
+        };
+        assert_eq!(profile.counters, [memory, allocation]);
     }
 
     #[test]
@@ -302,6 +392,14 @@ mod tests {
         assert_eq!(profile.threads[0].name, "thread 1");
         assert_eq!(profile.threads[0].total(), 13.0);
         assert!(!profile.is_timed() && !profile.records_markers);
+    }
+
+    #[test]
+    fn counters_need_times() {
+        let text = r#"(:eprof 1 :functions (("a")) :stacks ((0 nil))
+ :counters ((:name "Memory" :samples ((0 1))))
+ :threads ((:samples ((0 nil)))))"#;
+        assert!(read_text(text).unwrap().unwrap().counters.is_empty());
     }
 
     #[test]
@@ -323,6 +421,22 @@ mod tests {
             ("#1=((0 nil) . #1#)", "((0))", "wrong"),
         ] {
             let error = attempt(stacks, samples).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let counter = |counter: &str| {
+            let text = format!(
+                "(:eprof 1 :functions ((\"a\")) :stacks ((0 nil)) :counters ({counter}) \
+                 :threads ((:samples ((0 1)))))"
+            );
+            read_text(&text).map_err(|e| e.to_string()).map(|_| ())
+        };
+        assert_eq!(counter("(:samples ((0 1)))"), Ok(()));
+        for (wrong, reason) in [
+            ("(:thread 1 :samples ((0 1)))", "is not a counter"),
+            ("(:samples ((0)))", "is not a sample of a counter"),
+            ("(:samples ((0 1 \"2\")))", "is not a sample of a counter"),
+        ] {
+            let error = counter(wrong).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
         let no_threads = read_text("(:eprof 1 :functions ((\"a\")))").unwrap_err();

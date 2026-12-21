@@ -14,8 +14,7 @@
 //! - Samples can have the time since the previous one instead (50).
 //! - Markers had only one time (before 29), and now a start and an end.
 //!
-//! Not read: allocations, counters, screenshots, and the original places of
-//! code with source maps. The format that Firefox itself writes, "Gecko
+//! Not read: allocations, and the original places of code with source maps. The format that Firefox itself writes, "Gecko
 //! profiles", is another.
 
 use crate::builder::Builder;
