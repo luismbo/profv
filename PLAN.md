@@ -107,7 +107,17 @@ eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
 - First: timeline with thread tracks and range selection, call tree, flame
   graph, stack chart, marker chart and table, function list with callers and
   callees, sidebar, tooltips, transform menus and breadcrumbs.
-- Later: source and assembly views, counter tracks.
+- Later: source and assembly views.
+- Counters: Firefox's, as memory and process CPU, are `Profile::counters`,
+  each of a process with its main thread. A track for each follows the
+  threads of its process, in the order of their weights. As in the Firefox
+  Profiler, a level (memory) is drawn from the least to the most in view,
+  and its tooltip gives it from the least, with the range and the
+  operations; a rate (CPU) is count per millisecond, drawn to the most in
+  view, and a percent of that. A click shows its thread. The timeline
+  starts scrolled to the thread shown first, as tracks of counters and
+  screenshots may push it down. The CLI's `info` lists them; the TUI and
+  exports leave them out.
 - Left out: network chart, JS tracer, uploading.
 - Screenshots: Firefox's (`CompositorScreenshot` markers, whose data URLs
   hold JPEGs) are `Profile::screenshots`, not markers. The first track of
@@ -158,7 +168,7 @@ pinned, and code that uses it stays in the `gui` crate.
      parenthesis, such as `(anonymous namespace)::f`, and we don't;
    - it removes "non-virtual thunk to" from names, and we don't.
 
-   Not read yet: allocations and counters in Firefox's profiles, and the
+   Not read yet: allocations in Firefox's profiles, and the
    original places of code with source maps. No profile from samply itself was
    tried.
 3. **TUI.** Call tree, function list and menus, then flame graph, timeline,
@@ -284,8 +294,7 @@ pinned, and code that uses it stays in the `gui` crate.
    `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
    `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
    Not yet: Firefox's own format,
-   naming code with a symbol server, counters of memory and
-   CPU, network and IPC tracks, threads grouped by process, allocations,
+   naming code with a symbol server, network and IPC tracks, threads grouped by process, allocations,
    and transforms by category, own samples or markers.
 
 ## Risks

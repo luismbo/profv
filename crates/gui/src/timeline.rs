@@ -11,7 +11,7 @@ use model::layout::activity_layers;
 use model::state::State;
 use model::text::{brief_length, brief_time, round_times};
 use model::{CategoryId, Color};
-use model::{MarkerKind, Profile};
+use model::{Counter, MarkerKind, Profile};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -27,6 +27,8 @@ const TRACK: f32 = 44.0;
 const MARKERS: f32 = 26.0;
 /// The height of a band of screenshots.
 const SHOTS: f32 = 50.0;
+/// That of the track of a counter.
+const COUNTER: f32 = 32.0;
 const GRAPH: f32 = 25.0;
 const SAMPLES: f32 = 5.0;
 /// How near one has to be to an end of the selection to take it.
@@ -36,7 +38,10 @@ const ZOOM_BUTTON: f32 = 15.0;
 const SHORTEST: f64 = 1e-3;
 
 pub struct Track {
+    /// Or the main thread of the counter's process.
     pub thread: usize,
+    /// That which it shows instead of a thread, from the profile's.
+    pub counter: Option<usize>,
     /// Whether it belongs to the process of a track above.
     local: bool,
     title: String,
@@ -52,6 +57,7 @@ impl Track {
     pub fn height(&self) -> f32 {
         match () {
             _ if self.hidden => 0.0,
+            _ if self.counter.is_some() => COUNTER,
             _ if self.markers.is_empty() => TRACK + self.shots_height(),
             _ => TRACK + MARKERS + self.shots_height(),
         }
@@ -63,6 +69,15 @@ impl Track {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// The title, with the thread of a counter.
+    pub fn long_title(&self, tracks: &[Track]) -> String {
+        let thread = tracks.iter().find(|t| t.thread == self.thread && t.counter.is_none());
+        match (self.counter, thread) {
+            (Some(_), Some(thread)) => format!("{} — {}", self.title, thread.title),
+            _ => self.title.clone(),
+        }
     }
 }
 
@@ -104,17 +119,34 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 local: place > 0,
                 title: thread.name.clone(),
                 details: details.map(|pid| format!("PID: {pid}")),
+                counter: None,
                 markers: Vec::new(),
                 shots: Vec::new(),
                 hidden: false,
             });
+        }
+        // Those of the process, after its threads.
+        for (i, counter) in profile.counters.iter().enumerate() {
+            if threads.contains(&counter.thread) {
+                tracks.push(Track {
+                    thread: counter.thread,
+                    counter: Some(i),
+                    local: true,
+                    title: counter.name.clone(),
+                    details: None,
+                    markers: Vec::new(),
+                    shots: Vec::new(),
+                    hidden: false,
+                });
+            }
         }
     }
     // In the first track of the process that drew them.
     let mut windows: Vec<(usize, &str)> = Vec::new();
     for (i, shot) in profile.screenshots.iter().enumerate() {
         let pid = &profile.threads[shot.thread].pid;
-        let Some(track) = tracks.iter().position(|t| &profile.threads[t.thread].pid == pid) else {
+        let of_process = |t: &Track| t.counter.is_none() && &profile.threads[t.thread].pid == pid;
+        let Some(track) = tracks.iter().position(of_process) else {
             continue;
         };
         let band = match windows.iter().position(|&w| w == (track, shot.window.as_str())) {
@@ -131,7 +163,9 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
     for marker in profile.markers.iter().filter(|m| m.kind == MarkerKind::Gc) {
         // Those of the whole program go at the top.
         let track = match marker.thread {
-            Some(thread) => tracks.iter_mut().find(|track| track.thread == thread),
+            Some(thread) => {
+                tracks.iter_mut().find(|track| track.thread == thread && track.counter.is_none())
+            }
             None => tracks.first_mut(),
         };
         if let Some(track) = track {
@@ -177,6 +211,9 @@ struct Graph {
     /// Where there are samples, and whether they are highlighted.
     samples: Vec<(Range<usize>, bool)>,
     markers: Vec<Range<f32>>,
+    /// Of a counter, its level in each pixel, from 0 to 1, or NaN where it
+    /// has none.
+    line: Vec<f32>,
 }
 
 /// Averages over `radius` values to each side.
@@ -207,6 +244,33 @@ fn runs(values: &[u8]) -> Vec<(Range<usize>, u8)> {
 }
 
 impl Graph {
+    /// That of `counter`, whose time before the first sample is `interval`.
+    fn of_counter(counter: &Counter, key: GraphKey, interval: f64) -> Self {
+        let values = counter.values(interval);
+        let (least, most) = counter.scale(&values, &key.range);
+        let times = &counter.times;
+        let width = (key.range.end - key.range.start) / key.bins as f64;
+        let line = (0..key.bins).map(|bin| {
+            let start = key.range.start + width * bin as f64;
+            let (first, end) = (
+                times.partition_point(|&t| t < start),
+                times.partition_point(|&t| t < start + width),
+            );
+            let value = if first < end {
+                values[first..end].iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                // The value it had all through.
+                match counter.sample_at(start + width / 2.0, interval) {
+                    Some(i) if i < values.len() => values[i],
+                    _ => f64::NAN,
+                }
+            };
+            if most > least { ((value - least) / (most - least)) as f32 } else { 0.0 }
+        });
+        let line = line.collect();
+        Graph { key, layers: Vec::new(), samples: Vec::new(), markers: Vec::new(), line }
+    }
+
     fn new(state: &State, track: &Track, key: GraphKey, below: Option<&[bool]>) -> Self {
         let (profile, view) = (&state.profile, &state.view);
         let thread = &profile.threads[track.thread];
@@ -266,7 +330,7 @@ impl Graph {
                 _ => markers.push(start..end),
             }
         }
-        Graph { key, layers, samples, markers }
+        Graph { key, layers, samples, markers, line: Vec::new() }
     }
 }
 
@@ -299,9 +363,14 @@ pub struct Timeline {
     /// How many pixels of tracks are above those shown.
     pub scrolled: f32,
     pub bounds: Bounds<Pixels>,
+    /// The track to scroll to once the timeline knows where it is.
+    pub reveal: Option<usize>,
     graphs: Vec<Option<Rc<Graph>>>,
     /// The times and pictures of the profile's screenshots.
     shots: Vec<(f64, Arc<[u8]>)>,
+    counters: Vec<Counter>,
+    /// The time before the first sample of a counter.
+    interval: f64,
     /// Those decoded, once drawn, or `None` if they can't be.
     images: RefCell<HashMap<usize, Option<Arc<RenderImage>>>>,
 }
@@ -311,7 +380,16 @@ impl Timeline {
         let tracks = if profile.is_timed() { tracks(profile) } else { Vec::new() };
         let shots = profile.screenshots.iter().map(|s| (s.time, s.image.clone())).collect();
         let graphs = tracks.iter().map(|_| None).collect();
-        Timeline { graphs, tracks, shots, ..Timeline::default() }
+        let (counters, interval) = (profile.counters.clone(), profile.interval.unwrap_or(1.0));
+        Timeline { graphs, tracks, shots, counters, interval, ..Timeline::default() }
+    }
+
+    /// The counter whose track the mouse is on, at `at`, and its sample there.
+    pub fn counter_sample(&self, full: &Range<f64>, at: Point<Pixels>) -> Option<(usize, usize)> {
+        let Spot::Graph(track) = self.spot(full, at) else { return None };
+        let counter = self.tracks[track].counter?;
+        let i = self.counters[counter].sample_at(self.time_at(full, at.x), self.interval)?;
+        Some((counter, i))
     }
 
     /// Screenshot `i`, decoded.
@@ -550,6 +628,11 @@ impl Timeline {
         highlight: Option<&Highlight>,
     ) {
         self.bounds = bounds;
+        if let Some(track) = self.reveal.take() {
+            let bottom: f32 = self.tracks[..=track].iter().map(Track::height).sum();
+            let shown = self.tracks_area().size.height.as_f32();
+            self.scrolled = self.scrolled.max(bottom - shown);
+        }
         self.scroll_to(self.scrolled);
         let range = self.range(&state.profile.range);
         let bins = (self.plot().size.width.as_f32() * scale).round().max(1.0) as usize;
@@ -574,7 +657,11 @@ impl Timeline {
             };
             if self.graphs[i].as_ref().is_none_or(|graph| graph.key != key) {
                 let below = highlight.map(|h| &*h.nodes);
-                self.graphs[i] = Some(Rc::new(Graph::new(state, track, key, below)));
+                let graph = match track.counter {
+                    Some(c) => Graph::of_counter(&self.counters[c], key, self.interval),
+                    None => Graph::new(state, track, key, below),
+                };
+                self.graphs[i] = Some(Rc::new(graph));
             }
         }
     }
@@ -596,7 +683,7 @@ impl Timeline {
                 let height = px(track.height());
                 if !track.hidden && top + height > tracks.top() && top < tracks.bottom() {
                     let bounds = area(tracks.left(), top, tracks.size.width, height);
-                    let selected = threads.contains(&track.thread);
+                    let selected = track.counter.is_none() && threads.contains(&track.thread);
                     let graph = graph.as_deref();
                     self.paint_track(track, graph, selected, bounds, &range, theme, window, cx);
                 }
@@ -714,6 +801,10 @@ impl Timeline {
         let Some(graph) = graph else { return };
         let pixel = plot.size.width / graph.key.bins as f32;
         let x = |bin: f32| plot.left() + pixel * bin;
+        if let Some(counter) = track.counter {
+            self.paint_counter(counter, graph, bounds, range, theme, window);
+            return;
+        }
         let base = bounds.bottom() - px(SAMPLES + 1.0);
         for marker in &graph.markers {
             let width = (pixel * (marker.end - marker.start)).max(px(3.0));
@@ -760,6 +851,51 @@ impl Timeline {
             let strip = area(x(run.start as f32), base + px(1.0), width, px(SAMPLES));
             window.paint_quad(fill(strip, color));
         }
+    }
+
+    /// The graph of `counter`, as `graph` has it, in `bounds`.
+    fn paint_counter(
+        &self,
+        counter: usize,
+        graph: &Graph,
+        bounds: Bounds<Pixels>,
+        range: &Range<f64>,
+        theme: &Theme,
+        window: &mut Window,
+    ) {
+        let plot = self.plot();
+        let color = self.counters[counter].color;
+        let (fill_color, stroke) = (theme.category(color, false), theme.category(color, true));
+        let pixel = plot.size.width / graph.key.bins as f32;
+        let x = |bin: usize| plot.left() + pixel * bin as f32;
+        let (base, height) = (bounds.bottom() - px(2.0), bounds.size.height - px(6.0));
+        let y = |level: f32| base - height * level.clamp(0.0, 1.0);
+        let line_ = &graph.line;
+        let mut next = 0;
+        while let Some(start) = (next..line_.len()).find(|&i| !line_[i].is_nan()) {
+            let end = (start..line_.len()).find(|&i| line_[i].is_nan()).unwrap_or(line_.len());
+            next = end;
+            let mut top = vec![point(x(start), y(line_[start]))];
+            top.extend((start..end).map(|i| point(x(i) + pixel / 2.0, y(line_[i]))));
+            top.push(point(x(end), y(line_[end - 1])));
+            let mut area = top.clone();
+            area.extend([point(x(end), base), point(x(start), base)]);
+            polygon(&area, fill_color, window);
+            line(&top, 1.5, stroke, window);
+        }
+        // A dot where the mouse is.
+        let Some(mouse) = self.mouse.filter(|m| bounds.contains(m) && plot.contains(m)) else {
+            return;
+        };
+        let c = &self.counters[counter];
+        let values = c.values(self.interval);
+        let (least, most) = c.scale(&values, range);
+        let Some(i) = c.sample_at(self.time_at_in(range, mouse.x), self.interval) else { return };
+        let level = if most > least { ((values[i] - least) / (most - least)) as f32 } else { 0.0 };
+        let share = ((c.times[i] - range.start) / (range.end - range.start)).clamp(0.0, 1.0);
+        let center = point(plot.left() + plot.size.width * share as f32, y(level));
+        let dot = Bounds::new(center - point(px(4.0), px(4.0)), size(px(8.0), px(8.0)));
+        window.paint_quad(fill(dot, stroke).corner_radii(Corners::all(px(4.0))));
     }
 
     fn paint_selection(

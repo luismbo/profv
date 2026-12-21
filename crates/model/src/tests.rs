@@ -517,3 +517,36 @@ fn only_code_or_native() {
     assert_eq!(state.cycle_only(), "Showing all frames");
     assert_eq!(state.only(), Only::All);
 }
+
+#[test]
+fn counters() {
+    // Memory allocated and freed, and CPU used, 10 ms apart from 10 ms.
+    let times = vec![10.0, 20.0, 30.0, 40.0];
+    let memory = crate::Counter {
+        kind: crate::CounterKind::Accumulated,
+        times: times.clone(),
+        counts: vec![100.0, 50.0, -120.0, 20.0],
+        ..crate::Counter::default()
+    };
+    let cpu = crate::Counter {
+        kind: crate::CounterKind::Rate,
+        times,
+        counts: vec![5.0, 10.0, 0.0, 20.0],
+        ..crate::Counter::default()
+    };
+    assert_eq!(memory.values(5.0), [100.0, 150.0, 30.0, 50.0]);
+    assert_eq!(cpu.values(5.0), [1.0, 1.0, 0.0, 2.0]);
+    // With the samples just outside the range.
+    assert_eq!(memory.scale(&memory.levels(), &(0.0..100.0)), (30.0, 150.0));
+    assert_eq!(memory.scale(&memory.levels(), &(21.0..29.0)), (30.0, 150.0));
+    assert_eq!(memory.scale(&memory.levels(), &(0.0..15.0)), (100.0, 150.0));
+    assert_eq!(cpu.scale(&cpu.values(5.0), &(0.0..25.0)), (0.0, 1.0));
+    // A level stays until the next; a rate is of the time before it.
+    assert_eq!(memory.sample_at(25.0, 5.0), Some(1));
+    assert_eq!(memory.sample_at(5.0, 5.0), None);
+    assert_eq!(memory.sample_at(44.0, 5.0), Some(3));
+    assert_eq!(memory.sample_at(46.0, 5.0), None);
+    assert_eq!(cpu.sample_at(25.0, 5.0), Some(2));
+    assert_eq!(cpu.sample_at(6.0, 5.0), Some(0));
+    assert_eq!(cpu.sample_at(41.0, 5.0), None);
+}

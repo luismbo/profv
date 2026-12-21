@@ -18,11 +18,12 @@
 //! code with source maps. The format that Firefox itself writes, "Gecko
 //! profiles", is another.
 
-use crate::builder::{Builder, bytes_text};
+use crate::builder::Builder;
 use anyhow::{Context, Result, bail};
+use model::text::bytes_text;
 use model::{
-    CategoryId, Color, Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, Screenshot,
-    StackId, Thread, Unit,
+    CategoryId, Color, Counter, CounterKind, CounterUnit, Frame, Func, FuncId, Kind, Marker,
+    MarkerKind, Mode, Profile, Screenshot, StackId, Thread, Unit,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -47,6 +48,38 @@ struct Root {
     #[serde(default)]
     shared: Option<Part>,
     threads: Vec<Part>,
+    #[serde(default)]
+    counters: Vec<RawCounter>,
+}
+
+/// A value of a process over time, as its memory.
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct RawCounter {
+    name: String,
+    description: Option<String>,
+    pid: Option<Value>,
+    main_thread_index: Option<usize>,
+    display: Option<CounterDisplay>,
+    samples: Option<Samples>,
+    /// Where the samples were before version 43.
+    sample_groups: Option<Vec<SampleGroup>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct CounterDisplay {
+    graph_type: Option<String>,
+    unit: Option<String>,
+    color: Option<String>,
+    label: Option<String>,
+    sort_weight: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SampleGroup {
+    samples: Samples,
 }
 
 #[derive(Deserialize, Default)]
@@ -133,6 +166,9 @@ struct Samples {
     weight_type: Option<String>,
     #[serde(rename = "threadCPUDelta")]
     thread_cpu_delta: Column<f64>,
+    /// Those of counters.
+    count: Column<f64>,
+    number: Column<f64>,
     /// Only in the format of Firefox itself.
     schema: Option<IgnoredAny>,
 }
@@ -646,6 +682,70 @@ fn thread_names(threads: &[&Part]) -> Vec<String> {
     crate::builder::unique(with_id.collect())
 }
 
+/// The counters of `root`, as the Firefox Profiler shows them, with
+/// `threads` those read and `base` the start of time.
+fn read_counters(root: &Root, threads: &[&Part], base: f64) -> Vec<Counter> {
+    let mut counters = Vec::new();
+    for raw in &root.counters {
+        let main = raw.main_thread_index.and_then(|i| root.threads.get(i));
+        let same = |part: &&&Part| main.is_some_and(|main| std::ptr::eq(**part, main));
+        let pid = |part: &&&Part| raw.pid.is_some() && part.pid == raw.pid;
+        let Some(thread) =
+            threads.iter().position(|p| same(&p)).or_else(|| threads.iter().position(|p| pid(&p)))
+        else {
+            continue;
+        };
+        let groups = raw.sample_groups.iter().flatten().map(|group| &group.samples);
+        let Some(samples) = raw.samples.as_ref().or(groups.into_iter().next()) else { continue };
+        let display = raw.display.as_ref();
+        let text = |field: fn(&CounterDisplay) -> &Option<String>| {
+            display.and_then(|d| field(d).as_deref())
+        };
+        // As versions before 74 drew those that have no display.
+        let (kind, unit, color, label) = match raw.name.as_str() {
+            "malloc" | "Memory" => (CounterKind::Accumulated, "bytes", "orange", "Memory"),
+            "processCPU" => (CounterKind::Rate, "percent", "grey", "Process CPU"),
+            _ => (CounterKind::Rate, "", "grey", raw.name.as_str()),
+        };
+        let kind = match text(|d| &d.graph_type) {
+            Some("line-accumulated") => CounterKind::Accumulated,
+            Some("line-rate") => CounterKind::Rate,
+            _ => kind,
+        };
+        let unit = match text(|d| &d.unit).unwrap_or(unit) {
+            "bytes" => CounterUnit::Bytes,
+            "percent" => CounterUnit::Percent,
+            _ => CounterUnit::Number,
+        };
+        let mut counter = Counter {
+            name: text(|d| &d.label).unwrap_or(label).to_owned(),
+            description: raw.description.clone(),
+            thread,
+            kind,
+            unit,
+            color: Color::named(text(|d| &d.color).unwrap_or(color)),
+            ..Counter::default()
+        };
+        let counts = samples.count.iter().flatten();
+        let number = |i: usize| at(&samples.number, i).unwrap_or(0.0);
+        let mut numbers = Vec::new();
+        for (i, (time, count)) in sample_times(samples).into_iter().zip(counts).enumerate() {
+            let Some(time) = time else { continue };
+            counter.times.push(time - base);
+            counter.counts.push(count.unwrap_or(0.0));
+            numbers.push(number(i));
+        }
+        counter.numbers = samples.number.is_some().then_some(numbers);
+        if !counter.times.is_empty() {
+            let weight = display.and_then(|d| d.sort_weight).unwrap_or(0.0);
+            counters.push((weight, counter));
+        }
+    }
+    // As the Firefox Profiler sorts them.
+    counters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    counters.into_iter().map(|(_, counter)| counter).collect()
+}
+
 /// The times of `samples`, in the time of the file.
 fn sample_times(samples: &Samples) -> Vec<Option<f64>> {
     if let Some(times) = &samples.time {
@@ -817,6 +917,7 @@ fn convert(root: &Root) -> Result<Profile> {
         });
     }
 
+    builder.profile.counters = read_counters(root, &threads, base);
     let profile = &mut builder.profile;
     profile.screenshots.sort_by(|a, b| a.time.total_cmp(&b.time));
     if default_category.is_some() {
@@ -858,6 +959,7 @@ fn convert(root: &Root) -> Result<Profile> {
         profile.threads.iter_mut().for_each(|thread| thread.times.clear());
         profile.markers.clear();
         profile.screenshots.clear();
+        profile.counters.clear();
     }
     let mut profile = builder.finish()?;
     if timed {
@@ -1076,6 +1178,49 @@ mod tests {
         assert_eq!(base64("aGk/"), Some(b"hi?".to_vec()));
         assert_eq!(base64("aGk"), Some(b"hi".to_vec()));
         assert_eq!(base64("a*"), None);
+    }
+
+    #[test]
+    fn counters() {
+        let text = NEW.replace(
+            r#""markers": {"length": 0, "name": []}}]}"#,
+            r#""markers": {"length": 0, "name": []}}],
+            "counters": [
+              {"name": "processCPU", "category": "CPU", "pid": "10", "mainThreadIndex": 0,
+               "samples": {"length": 2, "time": [501, 502], "count": [5, 7]},
+               "display": {"graphType": "line-rate", "unit": "percent", "color": "grey",
+                           "label": "Process CPU", "sortWeight": 40}},
+              {"name": "malloc", "category": "Memory", "description": "Memory allocated",
+               "pid": "11", "mainThreadIndex": 1,
+               "sampleGroups": [{"samples": {"length": 3, "timeDeltas": [501, 1, 1],
+                                             "count": [100, -20, 5], "number": [3, 1, 2]}}]},
+              {"name": "unread", "pid": "99", "mainThreadIndex": 7,
+               "samples": {"length": 1, "time": [501], "count": [1]}}]}"#,
+        );
+        let profile = read_ok(&text);
+        let memory = Counter {
+            name: "Memory".into(),
+            description: Some("Memory allocated".into()),
+            thread: 1,
+            kind: CounterKind::Accumulated,
+            unit: CounterUnit::Bytes,
+            color: Color::Orange,
+            times: vec![1.0, 2.0, 3.0],
+            counts: vec![100.0, -20.0, 5.0],
+            numbers: Some(vec![3.0, 1.0, 2.0]),
+        };
+        let cpu = Counter {
+            name: "Process CPU".into(),
+            thread: 0,
+            kind: CounterKind::Rate,
+            unit: CounterUnit::Percent,
+            color: Color::Grey,
+            times: vec![1.0, 2.0],
+            counts: vec![5.0, 7.0],
+            ..Counter::default()
+        };
+        // By the weights of their order, those without first.
+        assert_eq!(profile.counters, [memory, cpu]);
     }
 
     #[test]

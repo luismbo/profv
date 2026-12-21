@@ -823,6 +823,42 @@ fn screenshots() {
 }
 
 #[test]
+fn counters() {
+    // Memory of the first process, which grows and then shrinks.
+    let mut p = profile();
+    p.counters.push(model::Counter {
+        name: "Memory".into(),
+        thread: 0,
+        kind: model::CounterKind::Accumulated,
+        unit: model::CounterUnit::Bytes,
+        times: vec![10.0, 40.0, 70.0],
+        counts: vec![1000.0, 3000.0, -2000.0],
+        ..model::Counter::default()
+    });
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    // After the threads of its process.
+    let titles = s.read(|v| {
+        let tracks = &v.timeline.tracks;
+        tracks.iter().map(|t| t.long_title(tracks)).collect::<Vec<_>>()
+    });
+    assert_eq!(titles, ["main", "worker", "Memory — main", "other"]);
+    let at = s.in_track(2, 0.5);
+    s.go(at, false);
+    let full = s.read(|v| v.state.profile.range.clone());
+    assert_eq!(s.read(|v| v.timeline.counter_sample(&full, at)), Some((0, 1)));
+    assert_eq!(s.read(|v| v.hovered_sample()), None);
+    // Not a sample of a thread.
+    assert_eq!(s.read(|v| v.timeline.counter_sample(&full, s.in_track(0, 0.5))), None);
+    // A click shows its thread, but chooses no call.
+    s.click(s.in_track(3, 0.5));
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [2]);
+    s.click(at);
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [0]);
+    // The first, not "ad", which ran then.
+    assert_eq!(s.selected(), "a");
+}
+
+#[test]
 fn markers_above_the_stack_chart() {
     let mut s = screen();
     s.keys("4");
@@ -957,6 +993,16 @@ fn pictures() {
         }
         s.go(point(x, top), false);
         s.picture(&directory.join("screenshot.png"));
+    }
+    let memory = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.counter.is_some()));
+    if let Some(track) = memory {
+        // The value of a counter, as memory.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        let viewer = s.viewer.clone();
+        s.update(|_, cx| viewer.update(cx, |v, _| v.timeline.reveal = Some(track)));
+        s.update(|_, _| ());
+        s.go(s.in_track(track - 1, 0.6), false);
+        s.picture(&directory.join("counter.png"));
     }
 }
 

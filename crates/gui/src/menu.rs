@@ -68,7 +68,7 @@ impl Viewer {
         let all = (Action::ShowAllTracks, "Show all tracks".to_owned());
         match kind {
             MenuKind::Track(i) => {
-                let name = tracks[i].title();
+                let name = tracks[i].long_title(tracks);
                 vec![
                     vec![
                         (Action::OnlyTrack(i), format!("Only show “{name}”")),
@@ -80,7 +80,7 @@ impl Viewer {
             _ => {
                 let items = tracks.iter().enumerate().map(|(i, track)| {
                     let mark = if track.hidden { "    " } else { "✓  " };
-                    (Action::ToggleTrack(i), format!("{mark}{}", track.title()))
+                    (Action::ToggleTrack(i), format!("{mark}{}", track.long_title(tracks)))
                 });
                 vec![items.collect(), vec![all]]
             }

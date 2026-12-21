@@ -10,7 +10,8 @@ use gpui::{
     prelude::*, px, size,
 };
 use model::CategoryId;
-use model::text::{brief_length, unit_name, weight_text};
+use model::text::{brief_length, bytes_text, unit_name, weight_text};
+use model::{CounterKind, CounterUnit};
 use model::{NodeId, Unit};
 
 /// How far from the mouse it is.
@@ -59,6 +60,9 @@ impl Viewer {
             return Some(tooltip);
         }
         if let Some(tooltip) = self.sample_tooltip(theme, window) {
+            return Some(tooltip);
+        }
+        if let Some(tooltip) = self.counter_tooltip(theme, window) {
             return Some(tooltip);
         }
         if let Some((mouse, amount, name, details)) = self.marker_tooltip() {
@@ -120,6 +124,9 @@ impl Viewer {
         if !self.timeline.in_graph(track, mouse.y) {
             return None;
         }
+        if self.timeline.tracks[track].counter.is_some() {
+            return None;
+        }
         let thread = self.timeline.tracks[track].thread;
         let samples = &self.state.profile.threads[thread];
         let i = samples.sample_at(self.timeline.time_at(full, mouse.x))?;
@@ -142,6 +149,44 @@ impl Viewer {
         let picture =
             div().pt(px(7.0)).child(gpui::img(image).w(px(width * scale)).h(px(height * scale)));
         Some(frame(mouse, header, Some(picture), Vec::new(), theme, window))
+    }
+
+    /// The value of the counter that the mouse is on, as the Firefox
+    /// Profiler shows it: memory from the least in the graph, and CPU as a
+    /// share of the most.
+    fn counter_tooltip(&self, theme: &Theme, window: &Window) -> Option<AnyElement> {
+        let mouse = self.timeline.mouse.filter(|_| self.drag.is_none())?;
+        let profile = &self.state.profile;
+        let (counter, i) = self.timeline.counter_sample(&profile.range, mouse)?;
+        let c = &profile.counters[counter];
+        let interval = profile.interval.unwrap_or(1.0);
+        let values = c.values(interval);
+        let (least, most) = c.scale(&values, &self.timeline.range(&profile.range));
+        let amount = |value: f64| match c.unit {
+            CounterUnit::Bytes => bytes_text(value),
+            CounterUnit::Percent => format!("{:.0}%", value * 100.0),
+            CounterUnit::Number => format!("{value:.0}"),
+        };
+        let mut details = Vec::new();
+        let value = match c.kind {
+            CounterKind::Accumulated => {
+                details.push(("Range in graph".to_owned(), amount(most - least)));
+                amount(values[i] - least)
+            }
+            CounterKind::Rate if c.unit == CounterUnit::Percent => {
+                amount(if most > 0.0 { values[i] / most } else { 0.0 })
+            }
+            CounterKind::Rate => format!("{}/ms", amount(values[i])),
+        };
+        if let Some(number) = c.numbers.as_ref().and_then(|numbers| numbers.get(i)) {
+            details.push(("Operations".to_owned(), format!("{number:.0} since the last sample")));
+        }
+        details.push(("Time".to_owned(), brief_length(c.times[i] - profile.range.start)));
+        details.push(("Thread".to_owned(), profile.threads[c.thread].name.clone()));
+        details.extend(c.description.clone().map(|d| ("Description".to_owned(), d)));
+        let swatch = theme.category(c.color, true);
+        let header = header(value, Some(swatch), c.name.clone(), theme);
+        Some(frame(mouse, header, None, details, theme, window))
     }
 
     fn sample_tooltip(&self, theme: &Theme, window: &Window) -> Option<AnyElement> {

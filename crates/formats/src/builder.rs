@@ -88,13 +88,3 @@ pub fn unique(names: Vec<String>) -> Vec<String> {
         })
         .collect()
 }
-
-pub fn bytes_text(bytes: f64) -> String {
-    let units = ["B", "kB", "MB", "GB", "TB"];
-    let (mut value, mut unit) = (bytes, 0);
-    while value.abs() >= 1000.0 && unit < units.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{value:.0} B") } else { format!("{value:.1} {}", units[unit]) }
-}

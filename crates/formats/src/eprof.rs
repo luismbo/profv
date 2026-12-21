@@ -1,8 +1,9 @@
 //! Files of eprof, whose manual describes them in "File format".
 
-use crate::builder::{Builder, bytes_text, unique};
+use crate::builder::{Builder, unique};
 use crate::sexp::{self, Value, has_property, property};
 use anyhow::{Result, bail, ensure};
+use model::text::bytes_text;
 use model::{Frame, Func, Kind, Marker, MarkerKind, Mode, Profile, Thread, Unit};
 use regex::Regex;
 use std::path::Path;

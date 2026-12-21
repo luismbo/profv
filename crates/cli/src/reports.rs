@@ -121,6 +121,14 @@ fn info(options: &Info) -> Result<String> {
         value["functions"] = json!(profile.funcs.len());
         value["markers"] = json!(profile.markers.len());
         value["screenshots"] = json!(profile.screenshots.len());
+        let counters = profile.counters.iter().map(|counter| {
+            json!({
+                "name": counter.name,
+                "thread": profile.threads[counter.thread].name,
+                "samples": counter.times.len(),
+            })
+        });
+        value["counters"] = json!(counters.collect::<Vec<_>>());
         let event = |(name, samples)| json!({"name": name, "samples": samples});
         value["events"] = profile.events.iter().cloned().map(event).collect();
         value["threads"] = threads
@@ -162,6 +170,20 @@ fn info(options: &Info) -> Result<String> {
     }
     if !profile.screenshots.is_empty() {
         line("Pictures:", format!("{} screenshots", profile.screenshots.len()));
+    }
+    if !profile.counters.is_empty() {
+        let mut names: Vec<(&str, usize)> = Vec::new();
+        for counter in &profile.counters {
+            match names.iter_mut().find(|(name, _)| *name == counter.name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((&counter.name, 1)),
+            }
+        }
+        let texts = names.iter().map(|(name, count)| match count {
+            1 => name.to_string(),
+            _ => format!("{name} ({count} processes)"),
+        });
+        line("Counters:", texts.collect::<Vec<_>>().join(", "));
     }
     if !profile.events.is_empty() {
         let events = profile.events.iter().map(|(name, count)| format!("{name} ({count})"));

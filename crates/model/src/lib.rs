@@ -274,6 +274,105 @@ pub struct Screenshot {
     pub image: std::sync::Arc<[u8]>,
 }
 
+/// How to draw a counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CounterKind {
+    /// Its counts add up to a level, as of memory allocated.
+    #[default]
+    Accumulated,
+    /// Each count is of the time since the one before, as of CPU used.
+    Rate,
+}
+
+/// What a counter counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CounterUnit {
+    #[default]
+    Number,
+    Bytes,
+    /// Of the most, as CPU used.
+    Percent,
+}
+
+/// A value of a process sampled over time, as Firefox's memory and CPU.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Counter {
+    /// As its track shows it, such as "Memory".
+    pub name: String,
+    pub description: Option<String>,
+    /// The main thread of its process.
+    pub thread: usize,
+    pub kind: CounterKind,
+    pub unit: CounterUnit,
+    pub color: Color,
+    /// In milliseconds, in order.
+    pub times: Vec<f64>,
+    /// What changed at each time.
+    pub counts: Vec<f64>,
+    /// How many things did, as allocations, if known.
+    pub numbers: Option<Vec<f64>>,
+}
+
+impl Counter {
+    /// Its level at each time, if its counts add up.
+    pub fn levels(&self) -> Vec<f64> {
+        let mut level = 0.0;
+        self.counts
+            .iter()
+            .map(|count| {
+                level += count;
+                level
+            })
+            .collect()
+    }
+
+    /// The rate at each time, per millisecond, with `interval` for the first.
+    pub fn rates(&self, interval: f64) -> Vec<f64> {
+        let delta = |i: usize| if i == 0 { interval } else { self.times[i] - self.times[i - 1] };
+        let rates = self.counts.iter().enumerate();
+        rates.map(|(i, count)| count / delta(i).max(1e-9)).collect()
+    }
+
+    /// Its values, as the graph shows them: levels or rates.
+    pub fn values(&self, interval: f64) -> Vec<f64> {
+        match self.kind {
+            CounterKind::Accumulated => self.levels(),
+            CounterKind::Rate => self.rates(interval),
+        }
+    }
+
+    /// The bottom and top of its graph when it shows `range`: the least and
+    /// most of `values` then, with those just outside it, or 0 for the least
+    /// rate.
+    pub fn scale(&self, values: &[f64], range: &Range<f64>) -> (f64, f64) {
+        let start = self.times.partition_point(|&t| t < range.start).saturating_sub(1);
+        let end = (self.times.partition_point(|&t| t <= range.end) + 1).min(values.len());
+        let shown = values.get(start..end).unwrap_or(&[]);
+        let most = shown.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let least = match self.kind {
+            CounterKind::Accumulated => shown.iter().copied().fold(f64::INFINITY, f64::min),
+            CounterKind::Rate => 0.0,
+        };
+        if shown.is_empty() { (0.0, 0.0) } else { (least, most) }
+    }
+
+    /// The sample whose value it had at `time`, with `interval` the time
+    /// before the first: of a level, the last before; of a rate, the one
+    /// that ends the time it is of.
+    pub fn sample_at(&self, time: f64, interval: f64) -> Option<usize> {
+        let (first, last) = (*self.times.first()?, *self.times.last()?);
+        match self.kind {
+            CounterKind::Accumulated if time <= last + interval => {
+                self.times.partition_point(|&t| t <= time).checked_sub(1)
+            }
+            CounterKind::Rate if time >= first - interval && time <= last => {
+                Some(self.times.partition_point(|&t| t < time))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What was sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -320,6 +419,7 @@ pub struct Profile {
     pub markers: Vec<Marker>,
     /// In order of time.
     pub screenshots: Vec<Screenshot>,
+    pub counters: Vec<Counter>,
     /// Whether the profiler can record markers, even if there are none.
     pub records_markers: bool,
     /// What was counted, and how often, if the file has more than one thing.

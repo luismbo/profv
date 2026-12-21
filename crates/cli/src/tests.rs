@@ -216,6 +216,35 @@ fn info() {
 }
 
 #[test]
+fn info_of_counters() {
+    // Firefox's, of two processes.
+    let fixture = include_str!("../../formats/tests/firefox-new.json");
+    let counter = |pid: &str, thread: usize, name: &str, label: &str| {
+        format!(
+            r#"{{"name": "{name}", "pid": "{pid}", "mainThreadIndex": {thread},
+                "samples": {{"length": 1, "time": [501], "count": [1]}},
+                "display": {{"graphType": "line-rate", "unit": "bytes", "label": "{label}"}}}}"#
+        )
+    };
+    let counters = [
+        counter("10", 0, "malloc", "Memory"),
+        counter("11", 1, "malloc", "Memory"),
+        counter("10", 0, "processCPU", "Process CPU"),
+    ];
+    let end = r#""markers": {"length": 0, "name": []}}]}"#;
+    let with = format!(
+        r#""markers": {{"length": 0, "name": []}}}}], "counters": [{}]}}"#,
+        counters.join(",")
+    );
+    let file = File::new(&fixture.replace(end, &with));
+    let text = file.run("info").unwrap();
+    assert!(text.contains("Counters:  Memory (2 processes), Process CPU\n"), "{text}");
+    let value = file.json("info");
+    let counter = json!({"name": "Memory", "thread": "other (child 11)", "samples": 1});
+    assert_eq!(value["counters"][1], counter);
+}
+
+#[test]
 fn export() {
     let file = eprof();
     let output = |extension| {

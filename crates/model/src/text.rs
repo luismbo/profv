@@ -72,6 +72,17 @@ pub fn round_times(range: &Range<f64>, least: f64) -> (Vec<f64>, f64) {
     (times.collect(), step)
 }
 
+/// An amount of memory, as "1.5 MB".
+pub fn bytes_text(bytes: f64) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB"];
+    let (mut value, mut unit) = (bytes, 0);
+    while value.abs() >= 1000.0 && unit < units.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{value:.0} B") } else { format!("{value:.1} {}", units[unit]) }
+}
+
 pub fn count_text(count: usize, what: &str) -> String {
     if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
 }
