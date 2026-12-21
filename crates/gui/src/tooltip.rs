@@ -16,6 +16,8 @@ use model::{NodeId, Unit};
 /// How far from the mouse it is.
 const OFFSET: f32 = 11.0;
 const METER: f32 = 150.0;
+/// The most that a screenshot takes either way.
+const SHOT: f32 = 350.0;
 
 /// What the samples of a call node were running.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +54,9 @@ impl Viewer {
     pub fn render_tooltip(&mut self, theme: &Theme, window: &Window) -> Option<AnyElement> {
         if self.drag.is_some() || self.menu.is_some() {
             return None;
+        }
+        if let Some(tooltip) = self.screenshot_tooltip(theme, window) {
+            return Some(tooltip);
         }
         if let Some(tooltip) = self.sample_tooltip(theme, window) {
             return Some(tooltip);
@@ -123,6 +128,22 @@ impl Viewer {
 
     /// The tooltip of the sample under the mouse in the timeline: when it was,
     /// and its stack.
+    /// The screenshot that the mouse is on, larger.
+    fn screenshot_tooltip(&self, theme: &Theme, window: &Window) -> Option<AnyElement> {
+        let mouse = self.timeline.mouse?;
+        let full = &self.state.profile.range;
+        let shot = self.timeline.screenshot_at(full, mouse)?;
+        let image = self.timeline.image(shot)?;
+        let pixels = image.size(0);
+        let (width, height) = (pixels.width.0 as f32, pixels.height.0.max(1) as f32);
+        let scale = (SHOT / width).min(SHOT / height);
+        let time = brief_length(self.timeline.shot_time(shot) - full.start);
+        let header = header(time, None, "Screenshot".into(), theme);
+        let picture =
+            div().pt(px(7.0)).child(gpui::img(image).w(px(width * scale)).h(px(height * scale)));
+        Some(frame(mouse, header, Some(picture), Vec::new(), theme, window))
+    }
+
     fn sample_tooltip(&self, theme: &Theme, window: &Window) -> Option<AnyElement> {
         let mouse = self.timeline.mouse?;
         let (thread, i) = self.hovered_sample()?;

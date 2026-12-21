@@ -21,8 +21,8 @@
 use crate::builder::{Builder, bytes_text};
 use anyhow::{Context, Result, bail};
 use model::{
-    CategoryId, Color, Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, StackId,
-    Thread, Unit,
+    CategoryId, Color, Frame, Func, FuncId, Kind, Marker, MarkerKind, Mode, Profile, Screenshot,
+    StackId, Thread, Unit,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -494,6 +494,10 @@ fn read_markers(
     let relative = |time: f64| (time - base).max(0.0);
     for i in 0..markers.name.as_ref().map_or(0, Vec::len) {
         let data = at(&markers.data, i).unwrap_or(Value::Null);
+        // Those are in their own track: see `read_screenshots`.
+        if data["type"] == "CompositorScreenshot" {
+            continue;
+        }
         let mut name = string(strings, at(&markers.name, i)).unwrap_or("?").to_owned();
         let data_end = data["endTime"].as_f64();
         let (phase, end) = match &markers.phase {
@@ -545,6 +549,63 @@ fn read_markers(
         });
     }
     result
+}
+
+/// The pictures of windows in `markers`, which are data URLs.
+fn read_screenshots(
+    markers: &Markers,
+    thread: usize,
+    base: f64,
+    strings: &[String],
+) -> Vec<Screenshot> {
+    let mut shots = Vec::new();
+    for i in 0..markers.name.as_ref().map_or(0, Vec::len) {
+        let data = at(&markers.data, i).unwrap_or(Value::Null);
+        if data["type"] != "CompositorScreenshot" {
+            continue;
+        }
+        // Those that end one have no picture.
+        let Some(url) = string(strings, data["url"].as_i64()) else { continue };
+        let Some((kind, encoded)) = url.split_once(";base64,") else { continue };
+        if !matches!(kind, "data:image/jpeg" | "data:image/png") {
+            continue;
+        }
+        let (Some(time), Some(image)) = (marker_start(markers, i), base64(encoded)) else {
+            continue;
+        };
+        let window = id_text(&Some(data["windowID"].clone())).unwrap_or_default();
+        shots.push(Screenshot {
+            time: (time - base).max(0.0),
+            thread,
+            window,
+            image: image.into(),
+        });
+    }
+    shots
+}
+
+/// The bytes of `text`, in base64, if it is.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for &c in text {
+        bits = bits << 6 | value(c)? as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    Some(bytes)
 }
 
 fn id_text(value: &Option<Value>) -> Option<String> {
@@ -733,6 +794,8 @@ fn convert(root: &Root) -> Result<Profile> {
             }
         }
         builder.profile.threads.push(thread);
+        let shots = read_screenshots(&part.markers, index, base, strings);
+        builder.profile.screenshots.extend(shots);
         builder.profile.markers.extend(read_markers(
             &part.markers,
             index,
@@ -755,6 +818,7 @@ fn convert(root: &Root) -> Result<Profile> {
     }
 
     let profile = &mut builder.profile;
+    profile.screenshots.sort_by(|a, b| a.time.total_cmp(&b.time));
     if default_category.is_some() {
         profile.categories = categories
             .iter()
@@ -793,6 +857,7 @@ fn convert(root: &Root) -> Result<Profile> {
     if !timed {
         profile.threads.iter_mut().for_each(|thread| thread.times.clear());
         profile.markers.clear();
+        profile.screenshots.clear();
     }
     let mut profile = builder.finish()?;
     if timed {
@@ -984,6 +1049,33 @@ mod tests {
                 "https://x.org/a.js",
             ]
         );
+    }
+
+    #[test]
+    fn screenshots() {
+        let text = NEW
+            .replace(r#""x.org"],"#, r#""x.org", "data:image/png;base64,iVBORw==", "Shot"],"#)
+            .replace(
+                r#""markers": {"length": 0, "name": []}"#,
+                r#""markers": {"length": 2, "name": [11, 11],
+                  "startTime": [501, 0], "endTime": [0, 502], "phase": [2, 3],
+                  "category": [0, 0],
+                  "data": [{"type": "CompositorScreenshot", "url": 10, "windowID": "0x1"},
+                           {"type": "CompositorScreenshot", "windowID": "0x1"}]}"#,
+            );
+        let profile = read_ok(&text);
+        let shot = Screenshot {
+            time: 1.0,
+            thread: 1,
+            window: "0x1".into(),
+            image: b"\x89PNG".to_vec().into(),
+        };
+        assert_eq!(profile.screenshots, [shot]);
+        // They are not markers too.
+        assert!(profile.markers.iter().all(|m| m.thread != Some(1)));
+        assert_eq!(base64("aGk/"), Some(b"hi?".to_vec()));
+        assert_eq!(base64("aGk"), Some(b"hi".to_vec()));
+        assert_eq!(base64("a*"), None);
     }
 
     #[test]

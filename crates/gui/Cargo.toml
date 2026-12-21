@@ -12,6 +12,8 @@ gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 formats = { path = "../formats" }
 model = { path = "../model" }
+# Decodes screenshots, as GPUI does its images.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # Without Xcode's Metal compiler, which runners and users may not have.
 [target.'cfg(target_os = "macos")'.dependencies]

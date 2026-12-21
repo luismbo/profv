@@ -260,6 +260,20 @@ pub struct Marker {
     pub details: Option<String>,
 }
 
+/// A picture of a window when the program drew it, as Firefox takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screenshot {
+    /// In milliseconds, as the times of samples. It shows the window until
+    /// the next one of it.
+    pub time: f64,
+    /// The thread whose process drew it.
+    pub thread: usize,
+    /// Which window, to tell them apart.
+    pub window: String,
+    /// The picture, encoded as JPEG or PNG.
+    pub image: std::sync::Arc<[u8]>,
+}
+
 /// What was sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -304,6 +318,8 @@ pub struct Profile {
     pub threads: Vec<Thread>,
     /// In the order they began.
     pub markers: Vec<Marker>,
+    /// In order of time.
+    pub screenshots: Vec<Screenshot>,
     /// Whether the profiler can record markers, even if there are none.
     pub records_markers: bool,
     /// What was counted, and how often, if the file has more than one thing.

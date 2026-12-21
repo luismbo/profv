@@ -42,8 +42,8 @@ It shows profiles that other programs record. It does not record them.
   `demo/firefox/record.sh`: Mozilla's Firefox, headless, driven through
   Marionette, starts its profiler once it is up, and profiler-cli names
   its code with Mozilla's symbol server. It keeps the four threads that
-  work, without Firefox's folder, the CPU's name and telemetry, and without
-  screenshots, which aren't shown. `demo/ripgrep.json.gz` is ripgrep
+  work, with the screenshots of its window, and without Firefox's folder,
+  the CPU's name and telemetry. `demo/ripgrep.json.gz` is ripgrep
   searching Cargo's copies of crates, recorded with perf and DWARF stacks
   by `demo/record.sh`, and saved named, without local folders, as CI has
   neither the binaries nor the kernel. The GUI starts with the first thread
@@ -108,7 +108,13 @@ eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
   graph, stack chart, marker chart and table, function list with callers and
   callees, sidebar, tooltips, transform menus and breadcrumbs.
 - Later: source and assembly views, counter tracks.
-- Left out: network chart, JS tracer, screenshots, uploading.
+- Left out: network chart, JS tracer, uploading.
+- Screenshots: Firefox's (`CompositorScreenshot` markers, whose data URLs
+  hold JPEGs) are `Profile::screenshots`, not markers. The first track of
+  the process that drew them has a band for each window above its graph,
+  a filmstrip of what the window showed at each place, decoded once
+  drawn; the mouse on one shows it larger. The CLI's `info` counts them;
+  the TUI and exports leave them out.
 
 GPUI is before 1.0 and its releases can break its API, so its version is
 pinned, and code that uses it stays in the `gui` crate.
@@ -278,7 +284,7 @@ pinned, and code that uses it stays in the `gui` crate.
    `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
    `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
    Not yet: Firefox's own format,
-   naming code with a symbol server, screenshots, counters of memory and
+   naming code with a symbol server, counters of memory and
    CPU, network and IPC tracks, threads grouped by process, allocations,
    and transforms by category, own samples or markers.
 

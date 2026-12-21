@@ -3,15 +3,20 @@
 
 use crate::paint::{Label, SCROLL_BAR, area, line, polygon, scroll_bar};
 use crate::theme::{ROW, Theme};
-use gpui::{App, Bounds, ContentMask, Corners, Hsla, Pixels, Point, Window, fill, point, px, size};
+use gpui::{
+    App, Bounds, ContentMask, Corners, Hsla, Pixels, Point, RenderImage, Window, fill, point, px,
+    size,
+};
 use model::layout::activity_layers;
 use model::state::State;
 use model::text::{brief_length, brief_time, round_times};
 use model::{CategoryId, Color};
 use model::{MarkerKind, Profile};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const RULER: f32 = 20.0;
 pub const LABELS: f32 = 150.0;
@@ -20,6 +25,8 @@ pub const MARGIN: f32 = 15.0;
 const INDENT: f32 = 15.0;
 const TRACK: f32 = 44.0;
 const MARKERS: f32 = 26.0;
+/// The height of a band of screenshots.
+const SHOTS: f32 = 50.0;
 const GRAPH: f32 = 25.0;
 const SAMPLES: f32 = 5.0;
 /// How near one has to be to an end of the selection to take it.
@@ -36,21 +43,35 @@ pub struct Track {
     details: Option<String>,
     /// Those to show above the graph.
     markers: Vec<Range<f64>>,
+    /// The screenshots of each window of its process, in bands at the top.
+    shots: Vec<Vec<usize>>,
     pub hidden: bool,
 }
 
 impl Track {
-    fn height(&self) -> f32 {
+    pub fn height(&self) -> f32 {
         match () {
             _ if self.hidden => 0.0,
-            _ if self.markers.is_empty() => TRACK,
-            _ => TRACK + MARKERS,
+            _ if self.markers.is_empty() => TRACK + self.shots_height(),
+            _ => TRACK + MARKERS + self.shots_height(),
         }
+    }
+
+    fn shots_height(&self) -> f32 {
+        SHOTS * self.shots.len() as f32
     }
 
     pub fn title(&self) -> &str {
         &self.title
     }
+}
+
+/// A picture, encoded as JPEG or PNG, as GPUI draws it.
+fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    // GPUI's are in BGRA.
+    image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
 /// The threads of `profile`, each process together, starting with its main one.
@@ -84,9 +105,28 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 title: thread.name.clone(),
                 details: details.map(|pid| format!("PID: {pid}")),
                 markers: Vec::new(),
+                shots: Vec::new(),
                 hidden: false,
             });
         }
+    }
+    // In the first track of the process that drew them.
+    let mut windows: Vec<(usize, &str)> = Vec::new();
+    for (i, shot) in profile.screenshots.iter().enumerate() {
+        let pid = &profile.threads[shot.thread].pid;
+        let Some(track) = tracks.iter().position(|t| &profile.threads[t.thread].pid == pid) else {
+            continue;
+        };
+        let band = match windows.iter().position(|&w| w == (track, shot.window.as_str())) {
+            Some(band) => band,
+            None => {
+                windows.push((track, &shot.window));
+                tracks[track].shots.push(Vec::new());
+                windows.len() - 1
+            }
+        };
+        let within = windows[..band].iter().filter(|(t, _)| *t == track).count();
+        tracks[track].shots[within].push(i);
     }
     for marker in profile.markers.iter().filter(|m| m.kind == MarkerKind::Gc) {
         // Those of the whole program go at the top.
@@ -260,12 +300,71 @@ pub struct Timeline {
     pub scrolled: f32,
     pub bounds: Bounds<Pixels>,
     graphs: Vec<Option<Rc<Graph>>>,
+    /// The times and pictures of the profile's screenshots.
+    shots: Vec<(f64, Arc<[u8]>)>,
+    /// Those decoded, once drawn, or `None` if they can't be.
+    images: RefCell<HashMap<usize, Option<Arc<RenderImage>>>>,
 }
 
 impl Timeline {
     pub fn new(profile: &Profile) -> Self {
         let tracks = if profile.is_timed() { tracks(profile) } else { Vec::new() };
-        Timeline { graphs: tracks.iter().map(|_| None).collect(), tracks, ..Timeline::default() }
+        let shots = profile.screenshots.iter().map(|s| (s.time, s.image.clone())).collect();
+        let graphs = tracks.iter().map(|_| None).collect();
+        Timeline { graphs, tracks, shots, ..Timeline::default() }
+    }
+
+    /// Screenshot `i`, decoded.
+    pub fn image(&self, i: usize) -> Option<Arc<RenderImage>> {
+        let mut images = self.images.borrow_mut();
+        images.entry(i).or_insert_with(|| decode(&self.shots[i].1)).clone()
+    }
+
+    /// When screenshot `i` was taken.
+    pub fn shot_time(&self, i: usize) -> f64 {
+        self.shots[i].0
+    }
+
+    /// The screenshots that each band of `track` shows, from the left, each
+    /// with where it is.
+    fn filmstrip(
+        &self,
+        track: &Track,
+        band: usize,
+        range: &Range<f64>,
+    ) -> Vec<(usize, Bounds<Pixels>)> {
+        let plot = self.plot();
+        let shots = &track.shots[band];
+        let Some(first) = shots.first().and_then(|&i| self.image(i)) else { return Vec::new() };
+        let size = first.size(0);
+        let height = SHOTS - 4.0;
+        let width = height * size.width.0 as f32 / size.height.0.max(1) as f32;
+        let mut strip = Vec::new();
+        let mut x = plot.left();
+        while x < plot.right() && width >= 1.0 {
+            // That which the window showed in the middle of it.
+            let time = self.time_at_in(range, x + px(width / 2.0));
+            let shown = shots.partition_point(|&i| self.shots[i].0 <= time);
+            if let Some(&i) = shown.checked_sub(1).map(|at| &shots[at]) {
+                strip.push((i, area(x, px(0.0), px(width), px(height))));
+            }
+            x += px(width);
+        }
+        strip
+    }
+
+    /// The screenshot that the mouse is on, at `at`.
+    pub fn screenshot_at(&self, full: &Range<f64>, at: Point<Pixels>) -> Option<usize> {
+        let Spot::Graph(index) = self.spot(full, at) else { return None };
+        let track = &self.tracks[index];
+        let above: f32 = self.tracks[..index].iter().map(Track::height).sum();
+        let top = self.tracks_area().top() - px(self.scrolled) + px(above + 1.0);
+        let band = ((at.y - top).as_f32() / SHOTS).floor();
+        if band < 0.0 || band as usize >= track.shots.len() {
+            return None;
+        }
+        let strip = self.filmstrip(track, band as usize, &self.range(full));
+        strip.iter().find(|(_, b)| at.x >= b.left() && at.x < b.right()).map(|(i, _)| *i)
     }
 
     /// The time that the tracks show.
@@ -302,7 +401,12 @@ impl Timeline {
 
     /// The time at `x`, or at the nearest end.
     pub fn time_at(&self, full: &Range<f64>, x: Pixels) -> f64 {
-        let (plot, range) = (self.plot(), self.range(full));
+        self.time_at_in(&self.range(full), x)
+    }
+
+    /// The same, if the tracks show `range`.
+    fn time_at_in(&self, range: &Range<f64>, x: Pixels) -> f64 {
+        let plot = self.plot();
         let share = ((x - plot.left()).as_f32() / plot.size.width.as_f32()).clamp(0.0, 1.0);
         range.start + share as f64 * (range.end - range.start)
     }
@@ -493,7 +597,8 @@ impl Timeline {
                 if !track.hidden && top + height > tracks.top() && top < tracks.bottom() {
                     let bounds = area(tracks.left(), top, tracks.size.width, height);
                     let selected = threads.contains(&track.thread);
-                    self.paint_track(track, graph.as_deref(), selected, bounds, theme, window, cx);
+                    let graph = graph.as_deref();
+                    self.paint_track(track, graph, selected, bounds, &range, theme, window, cx);
                 }
                 top += height;
             }
@@ -548,6 +653,7 @@ impl Timeline {
         graph: Option<&Graph>,
         selected: bool,
         bounds: Bounds<Pixels>,
+        range: &Range<f64>,
         theme: &Theme,
         window: &mut Window,
         cx: &mut App,
@@ -570,6 +676,28 @@ impl Timeline {
             window.paint_quad(fill(area(left, top, edge.0, height), edge.1));
         }
 
+        for band in 0..track.shots.len() {
+            let y = top + px(1.0 + SHOTS * band as f32 + 2.0);
+            let plot = area(plot.left(), y, plot.size.width, px(SHOTS - 4.0));
+            for (i, at) in self.filmstrip(track, band, range) {
+                let Some(image) = self.image(i) else { continue };
+                let at = area(at.left(), y, at.size.width, at.size.height);
+                let _ = window.paint_image(plot, at, Corners::default(), image, 0, false);
+                window.paint_quad(fill(
+                    area(at.right() - px(1.0), y, px(1.0), at.size.height),
+                    theme.border,
+                ));
+            }
+        }
+        if !track.shots.is_empty() {
+            let y = top + px(1.0 + track.shots_height());
+            window.paint_quad(fill(
+                area(plot.left(), y - px(1.0), plot.size.width, px(1.0)),
+                theme.border,
+            ));
+        }
+        // Next to the graph, below any screenshots.
+        let (top, height) = (top + px(track.shots_height()), height - px(track.shots_height()));
         let label = area(left, top, plot.left() - left - px(4.0), height);
         window.with_content_mask(Some(ContentMask { bounds: label }), |window| {
             let lines = if track.details.is_some() { 2.0 } else { 1.0 };

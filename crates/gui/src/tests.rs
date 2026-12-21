@@ -787,6 +787,42 @@ fn tooltips_of_samples() {
 }
 
 #[test]
+fn screenshots() {
+    // Of one window, red and then blue, when the first process drew it.
+    let png = |rgb: [u8; 3]| {
+        let image = image::RgbImage::from_pixel(16, 9, image::Rgb(rgb));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        Arc::from(bytes.into_inner())
+    };
+    let mut p = profile();
+    for (time, thread, color) in [(0.0, 1, [255, 0, 0]), (50.0, 0, [0, 0, 255])] {
+        let window = "1".into();
+        p.screenshots.push(model::Screenshot { time, thread, window, image: png(color) });
+    }
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    let (left, right) = (s.in_track(0, 0.2).x, s.in_track(0, 0.8).x);
+    let top = s.read(|v| v.timeline.bounds.top()) + px(crate::timeline::RULER + 10.0);
+    let at = |s: &mut Screen, x| {
+        s.go(point(x, top), false);
+        s.read(|v| v.timeline.screenshot_at(&v.state.profile.range, point(x, top)))
+    };
+    assert_eq!(at(&mut s, left), Some(0));
+    assert_eq!(at(&mut s, right), Some(1));
+    let size = s.read(|v| v.timeline.image(1).map(|image| image.size(0)));
+    assert_eq!(size.map(|size| (size.width.0, size.height.0)), Some((16, 9)));
+    // That is the first process's track, which is taller than the others.
+    let heights = s.read(|v| v.timeline.tracks.iter().map(|t| t.height()).collect::<Vec<_>>());
+    assert!(heights[0] > heights[2], "{heights:?}");
+    // Not in the graph below them.
+    s.go(s.in_track(1, 0.2), false);
+    assert_eq!(
+        s.read(|v| v.timeline.screenshot_at(&v.state.profile.range, s.in_track(1, 0.2))),
+        None
+    );
+}
+
+#[test]
 fn markers_above_the_stack_chart() {
     let mut s = screen();
     s.keys("4");
@@ -909,6 +945,18 @@ fn pictures() {
         let mut s = Screen::new(shown(), 1280.0, 800.0, true);
         s.keys("J 2");
         s.picture(&directory.join("code.png"));
+    }
+    if !s.read(|v| v.state.profile.screenshots.is_empty()) {
+        // One of the screenshots, larger.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        let top = s.read(|v| v.timeline.bounds.top()) + px(crate::timeline::RULER + 20.0);
+        let full = s.read(|v| v.state.profile.range.clone());
+        let mut x = s.in_track(0, 0.55).x;
+        while s.read(|v| v.timeline.screenshot_at(&full, point(x, top))).is_none() {
+            x += px(1.0);
+        }
+        s.go(point(x, top), false);
+        s.picture(&directory.join("screenshot.png"));
     }
 }
 

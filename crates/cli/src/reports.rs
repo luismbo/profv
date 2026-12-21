@@ -120,6 +120,7 @@ fn info(options: &Info) -> Result<String> {
         value["groupLabel"] = json!(profile.group_label);
         value["functions"] = json!(profile.funcs.len());
         value["markers"] = json!(profile.markers.len());
+        value["screenshots"] = json!(profile.screenshots.len());
         let event = |(name, samples)| json!({"name": name, "samples": samples});
         value["events"] = profile.events.iter().cloned().map(event).collect();
         value["threads"] = threads
@@ -158,6 +159,9 @@ fn info(options: &Info) -> Result<String> {
     line("Functions:", profile.funcs.len().to_string());
     if profile.records_markers || !profile.markers.is_empty() {
         line("Markers:", profile.markers.len().to_string());
+    }
+    if !profile.screenshots.is_empty() {
+        line("Pictures:", format!("{} screenshots", profile.screenshots.len()));
     }
     if !profile.events.is_empty() {
         let events = profile.events.iter().map(|(name, count)| format!("{name} ({count})"));

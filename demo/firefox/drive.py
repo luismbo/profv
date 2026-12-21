@@ -28,7 +28,7 @@ time.sleep(3)
 send("Marionette:SetContext", {"value": "chrome"})
 send("WebDriver:ExecuteScript", {"script": """
   Services.profiler.StartProfiler(64 * 1024 * 1024, 1,
-    ["js", "stackwalk", "ipcmessages", "processcpu", "memory", "jssources"],
+    ["js", "stackwalk", "screenshots", "ipcmessages", "processcpu", "memory", "jssources"],
     ["GeckoMain", "Compositor", "Renderer", "DOM Worker", "StyleThread"]);
 """, "args": []})
 time.sleep(0.5)
