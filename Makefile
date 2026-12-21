@@ -1,6 +1,8 @@
 # The checks that CI runs, and the web page.
 CARGO ?= cargo
-DEMO = demo/demo.eprof
+DEMO = demo/ripgrep.json.gz
+# A function of the demo whose callers the page shows.
+CALLERS = malloc
 
 all:
 	$(CARGO) build --release
@@ -19,11 +21,10 @@ site:
 	PICTURES=$(CURDIR)/_shots PROFILE=$(CURDIR)/$(DEMO) \
 		$(CARGO) test --locked -p profv-gui -p tui pictures
 	$(CARGO) build --locked -p profv
-	cd demo && ../target/debug/profv info demo.eprof > ../_shots/info.txt
-	cd demo && ../target/debug/profv report demo.eprof -n 8 > ../_shots/report.txt
-	cd demo && ../target/debug/profv callers demo.eprof SPROF-DEMO::FIB > ../_shots/callers.txt
-	cp _shots/stack-markers.png _shots/start.png _shots/flame.png \
-		_shots/functions.png _shots/markers.png _site/images
+	cd demo && ../target/debug/profv info ripgrep.json.gz > ../_shots/info.txt
+	cd demo && ../target/debug/profv report ripgrep.json.gz -n 10 > ../_shots/report.txt
+	cd demo && ../target/debug/profv callers ripgrep.json.gz $(CALLERS) > ../_shots/callers.txt
+	cp _shots/stack.png _shots/start.png _shots/flame.png _shots/functions.png _site/images
 	ffmpeg -v error -y -f concat -i _shots/tour/frames.txt \
 		-vf "fps=20,scale=1280:-2:flags=lanczos" -c:v libx264 -crf 22 \
 		-preset slow -pix_fmt yuv420p -movflags +faststart _site/images/tour.mp4

@@ -12,7 +12,7 @@
 use crate::Options;
 use crate::builder::Builder;
 use crate::perf::event_name;
-use crate::symbols::{Image, Kernel, Place, perf_map};
+use crate::symbols::{Image, Kernel, Place, Rule, perf_map};
 use anyhow::{Context, Result, bail};
 use model::{Frame, Func, Kind, Library, Mode, Profile, Thread};
 use std::collections::{BTreeMap, HashMap};
@@ -43,7 +43,21 @@ const ID: u64 = 1 << 6;
 const CPU: u64 = 1 << 7;
 const PERIOD: u64 = 1 << 8;
 const STREAM_ID: u64 = 1 << 9;
+const RAW: u64 = 1 << 10;
+const BRANCH_STACK: u64 = 1 << 11;
+const REGS_USER: u64 = 1 << 12;
+const STACK_USER: u64 = 1 << 13;
 const IDENTIFIER: u64 = 1 << 16;
+
+/// Branch stacks have an index, with this bit of their type.
+const BRANCH_HW_INDEX: u64 = 1 << 17;
+
+// The registers of x86-64 that samples may have, by bit.
+const REG_BP: u32 = 6;
+const REG_SP: u32 = 7;
+const REG_IP: u32 = 8;
+/// The registers' ABI: 64-bit.
+const ABI_64: u64 = 2;
 
 // Features.
 const BUILD_ID: usize = 2;
@@ -58,6 +72,7 @@ const MISC_BUILD_ID_SIZE: u16 = 1 << 15;
 
 /// Call chains have these between the kernel's frames and the program's.
 const CONTEXT_KERNEL: u64 = -128i64 as u64;
+const CONTEXT_USER: u64 = -512i64 as u64;
 const CONTEXT_MAX: u64 = -4095i64 as u64;
 
 /// Little-endian numbers in `bytes`.
@@ -92,6 +107,9 @@ struct Attr {
     read_format: u64,
     /// Whether other records end with the thread, time and so on.
     sample_id_all: bool,
+    branch_sample_type: u64,
+    /// Which registers of the program samples have, by bit.
+    sample_regs_user: u64,
     name: Option<String>,
 }
 
@@ -104,6 +122,9 @@ impl Attr {
             sample_type: b.u64(24)?,
             read_format: b.u64(32)?,
             sample_id_all: b.u64(40)? & (1 << 18) != 0,
+            // Newer than the first version.
+            branch_sample_type: b.u64(72).unwrap_or(0),
+            sample_regs_user: b.u64(80).unwrap_or(0),
             name: None,
         })
     }
@@ -213,6 +234,8 @@ struct Recording {
     samples: Vec<Sample>,
     lost: u64,
     compressed: bool,
+    /// How to unwind from addresses of images, as they say.
+    rules: HashMap<(usize, u64), Option<Rule>>,
 }
 
 impl Recording {
@@ -412,14 +435,59 @@ impl Recording {
             for i in 0..count {
                 chain.push(b.u64(at + 8 + 8 * i)?);
             }
-        } else if let Some(ip) = ip {
-            let context = if misc & MISC_CPUMODE == MISC_KERNEL { CONTEXT_KERNEL } else { 0 };
-            chain.extend([context, ip]);
+            at += 8 + 8 * count;
+        }
+        if types & RAW != 0 {
+            at += 4 + b.u32(at)? as usize;
+        }
+        if types & BRANCH_STACK != 0 {
+            let count = b.u64(at)? as usize;
+            let index = attr.branch_sample_type & BRANCH_HW_INDEX != 0;
+            at += 8 + 8 * index as usize + 24 * count;
+        }
+        // With `perf record --call-graph dwarf`, the program's registers and
+        // the top of its stack, from which to find its callers.
+        let mut regs = None;
+        if types & REGS_USER != 0 {
+            let abi = b.u64(at)?;
+            at += 8;
+            let mask = attr.sample_regs_user;
+            if abi == ABI_64 {
+                let reg = |bit: u32| -> Option<u64> {
+                    (mask & (1 << bit) != 0)
+                        .then(|| (mask & ((1 << bit) - 1)).count_ones() as usize)
+                        .and_then(|i| b.u64(at + 8 * i).ok())
+                };
+                regs = reg(REG_IP).zip(reg(REG_SP)).map(|(ip, sp)| (ip, sp, reg(REG_BP)));
+            }
+            if abi != 0 {
+                at += 8 * mask.count_ones() as usize;
+            }
+        }
+        let mut stack: &[u8] = &[];
+        if types & STACK_USER != 0 {
+            let size = b.u64(at)? as usize;
+            if size != 0 {
+                let used = b.u64(at + 8 + size)? as usize;
+                stack = body.get(at + 8..at + 8 + used.min(size)).unwrap_or_default();
+            }
         }
         let (pid, tid) = match tid_at {
             Some(at) => (b.u32(at)?, b.u32(at + 4)?),
             None => (0, 0),
         };
+        let user = chain.iter().position(|&a| a == CONTEXT_USER);
+        let walked = user.is_none_or(|i| chain.len() - i <= 2);
+        if let Some(regs) = regs.filter(|_| walked && !stack.is_empty()) {
+            chain.truncate(user.unwrap_or(chain.len()));
+            chain.push(CONTEXT_USER);
+            chain.extend(self.unwind(pid, regs, stack));
+        } else if types & CALLCHAIN == 0
+            && let Some(ip) = ip
+        {
+            let context = if misc & MISC_CPUMODE == MISC_KERNEL { CONTEXT_KERNEL } else { 0 };
+            chain.extend([context, ip]);
+        }
         let thread =
             if tid == 0 { ThreadId::Idle(cpu.unwrap_or(0)) } else { ThreadId::Thread(tid) };
         let command = self.commands.get(&tid).or_else(|| self.commands.get(&pid));
@@ -429,6 +497,64 @@ impl Recording {
         let frames = self.frames(pid, &chain);
         self.samples.push(Sample { event, pid, thread, time, frames });
         Ok(())
+    }
+
+    /// The addresses of the program's frames, innermost first, from its
+    /// registers (instruction, stack and frame pointers) and the top of its
+    /// stack, which was at the stack pointer: as the binaries' call frame
+    /// information says, or else by frame pointers.
+    fn unwind(&mut self, pid: u32, regs: (u64, u64, Option<u64>), stack: &[u8]) -> Vec<u64> {
+        let (mut ip, mut sp, mut bp) = regs;
+        let top = regs.1;
+        let read = |address: u64| -> Option<u64> {
+            let at = usize::try_from(address.checked_sub(top)?).ok()?;
+            Some(u64::from_le_bytes(stack.get(at..at + 8)?.try_into().ok()?))
+        };
+        let mut found = vec![ip];
+        for depth in 0..256 {
+            let maps = self.maps.get(&pid).map(Vec::as_slice).unwrap_or_default();
+            let Some(map) = maps.iter().rev().find(|m| ip >= m.start && ip < m.end).cloned() else {
+                break;
+            };
+            // Return addresses are after the call, maybe in another function.
+            let probe = if depth == 0 { ip } else { ip - 1 };
+            let offset = probe - map.start + map.offset;
+            let slot = &mut self.images[map.image];
+            let image = slot.loaded.get_or_insert_with(|| {
+                Image::load(Path::new(&slot.path), slot.build_id.as_deref())
+            });
+            let rule = match image {
+                Some(image) => *self.rules.entry((map.image, offset)).or_insert_with(|| {
+                    image.address(offset).and_then(|address| image.rule(address))
+                }),
+                None => None,
+            };
+            let next = match rule {
+                Some(Rule { ra: None, .. }) => break,
+                Some(Rule { cfa_from_bp, cfa_offset, ra: Some(ra), bp: saved }) => {
+                    let base = if cfa_from_bp { bp } else { Some(sp) };
+                    let Some(cfa) = base.map(|base| base.wrapping_add_signed(cfa_offset)) else {
+                        break;
+                    };
+                    let caller_bp = match saved {
+                        Some(saved) => read(cfa.wrapping_add_signed(saved)),
+                        None => bp,
+                    };
+                    read(cfa.wrapping_add_signed(ra)).map(|ra| (ra, cfa, caller_bp))
+                }
+                // Without call frame information, as frame pointers say.
+                None => bp.filter(|&bp| bp >= sp).and_then(|frame| {
+                    Some((read(frame.checked_add(8)?)?, frame + 16, read(frame)))
+                }),
+            };
+            let Some((ra, cfa, caller_bp)) = next else { break };
+            if ra == 0 || cfa <= sp {
+                break;
+            }
+            (ip, sp, bp) = (ra, cfa, caller_bp);
+            found.push(ip);
+        }
+        found
     }
 
     /// Where the addresses of a call chain are, outermost first. Each is
@@ -768,6 +894,26 @@ fn build(mut recording: Recording, options: &Options) -> Result<Profile> {
         profile.mode = Mode::Cpu;
         let gap = profile.usual_gap().map(|gap| (gap * 1000.0).round() / 1000.0);
         profile.interval = gap.filter(|&gap| gap > 0.0);
+        // A thread is only sampled while it runs, each time for an interval,
+        // or for less if it started running since the sample before.
+        if let Some(interval) = profile.interval {
+            for thread in &mut profile.threads {
+                let gaps = thread.times.iter().scan(None, |last: &mut Option<f64>, &time| {
+                    let gap = last.map_or(interval, |last| time - last);
+                    *last = Some(time);
+                    Some(Some(gap.min(interval)))
+                });
+                thread.cpu = gaps.collect();
+            }
+        }
+    }
+    // The program, if one ran.
+    let mut pids =
+        samples.iter().filter(|s| matches!(s.thread, ThreadId::Thread(_))).map(|s| s.pid);
+    if let Some(pid) = pids.next()
+        && pids.all(|other| other == pid)
+    {
+        profile.product = recording.commands.get(&pid).cloned();
     }
     profile.events = events;
     if recording.lost > 0 {
@@ -846,20 +992,40 @@ mod tests {
 
     /// The attributes of cpu-clock, with what samples have.
     fn attr() -> Vec<u8> {
+        attr_with(TYPES, 0)
+    }
+
+    /// The same, with other things in samples, and these registers.
+    fn attr_with(types: u64, registers: u64) -> Vec<u8> {
         let mut attr = vec![0u8; 128];
         attr[0..4].copy_from_slice(&1u32.to_le_bytes());
         attr[4..8].copy_from_slice(&128u32.to_le_bytes());
-        attr[24..32].copy_from_slice(&TYPES.to_le_bytes());
+        attr[24..32].copy_from_slice(&types.to_le_bytes());
         attr[40..48].copy_from_slice(&(1u64 << 18).to_le_bytes());
+        attr[80..88].copy_from_slice(&registers.to_le_bytes());
         attr
+    }
+
+    /// Records of a process that starts running this test's binary, which
+    /// has `address`, at times from 1000 ns.
+    fn process(address: u64) -> Vec<u8> {
+        let (start, end, offset, exe) = own_map(address);
+        // Ends of other records: the thread and time, and the CPU.
+        let id = |time: u64| [u32s(&[42, 43]), u64s(&[time]), u32s(&[0, 0])].concat();
+        let exec = record(COMM, MISC_COMM_EXEC, &[u32s(&[42, 43]), text("app"), id(1000)].concat());
+        let mut mmap = [u32s(&[42, 43]), u64s(&[start, end - start, offset])].concat();
+        mmap.extend(u32s(&[0, 0]));
+        mmap.extend(u64s(&[0, 0]));
+        mmap.extend(u32s(&[5, 2]));
+        mmap.extend(text(&exe));
+        mmap.extend(id(2000));
+        // Out of order, as perf may write them.
+        [record(MMAP2, 2, &mmap), exec].concat()
     }
 
     /// Records of a process that runs this test's binary, at times from
     /// 1000 ns, and a sample in it and in the kernel.
     fn records(address: u64) -> Vec<u8> {
-        let (start, end, offset, exe) = own_map(address);
-        // Ends of other records: the thread and time, and the CPU.
-        let id = |time: u64| [u32s(&[42, 43]), u64s(&[time]), u32s(&[0, 0])].concat();
         let sample = |time: u64, chain: &[u64]| {
             let mut body = u64s(&[chain[chain.len() - 1]]);
             body.extend(u32s(&[42, 43]));
@@ -869,17 +1035,7 @@ mod tests {
             body.extend(u64s(chain));
             record(SAMPLE, 2, &body)
         };
-        let exec = record(COMM, MISC_COMM_EXEC, &[u32s(&[42, 43]), text("app"), id(1000)].concat());
-        let mut mmap = [u32s(&[42, 43]), u64s(&[start, end - start, offset])].concat();
-        mmap.extend(u32s(&[0, 0]));
-        mmap.extend(u64s(&[0, 0]));
-        mmap.extend(u32s(&[5, 2]));
-        mmap.extend(text(&exe));
-        mmap.extend(id(2000));
-        let mut out = Vec::new();
-        // Out of order, as perf may write them.
-        out.extend(record(MMAP2, 2, &mmap));
-        out.extend(exec);
+        let mut out = process(address);
         out.extend(sample(3000, &[-512i64 as u64, address]));
         out.extend(sample(
             4_003_000,
@@ -889,13 +1045,17 @@ mod tests {
     }
 
     fn file(records: &[u8]) -> Vec<u8> {
+        file_with(attr(), records)
+    }
+
+    fn file_with(attr: Vec<u8>, records: &[u8]) -> Vec<u8> {
         let attr_at = 104u64;
         let ids_at = attr_at + 144;
         let data_at = ids_at;
         let mut out = MAGIC.to_vec();
         out.extend(u64s(&[104, 144, attr_at, 144, data_at, records.len() as u64, 0, 0]));
         out.extend(u64s(&[0, 0, 0, 0]));
-        out.extend(attr());
+        out.extend(attr);
         out.extend(u64s(&[ids_at, 0]));
         out.extend(records);
         out
@@ -912,6 +1072,39 @@ mod tests {
             names.join(";")
         });
         stacks.collect()
+    }
+
+    #[inline(never)]
+    fn callee() -> u64 {
+        std::hint::black_box(3)
+    }
+
+    #[inline(never)]
+    fn caller() -> u64 {
+        callee() + std::hint::black_box(1)
+    }
+
+    /// With `--call-graph dwarf`: the program's frames from its registers and
+    /// stack, here as at the start of `callee`, called from `caller`.
+    #[test]
+    fn dwarf_stacks() {
+        let ip = callee as fn() -> u64 as usize as u64;
+        let ra = caller as fn() -> u64 as usize as u64 + 1;
+        let (sp, bp) = (0x7fff_0000_0000, 0x7fff_0000_0100);
+        let types = IP | TID | TIME | CPU | PERIOD | CALLCHAIN | REGS_USER | STACK_USER;
+        let registers = 1 << REG_BP | 1 << REG_SP | 1 << REG_IP;
+        let mut body = u64s(&[ip]);
+        body.extend(u32s(&[42, 43]));
+        body.extend(u64s(&[3000]));
+        body.extend(u32s(&[1, 0]));
+        // The period, a call chain of the kernel's frames only, the registers
+        // by bit and the stack, with the return address on its top.
+        body.extend(u64s(&[1_000_000, 0, ABI_64, bp, sp, ip, 8, ra, 8]));
+        let mut records = process(ip);
+        records.extend(record(SAMPLE, 2, &body));
+        let bytes = file_with(attr_with(types, registers), &records);
+        let profile = read(&bytes, &Options::default()).unwrap().unwrap();
+        assert_eq!(names(&profile), ["caller;callee"]);
     }
 
     #[test]

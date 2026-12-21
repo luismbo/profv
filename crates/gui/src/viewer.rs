@@ -161,13 +161,16 @@ pub struct Viewer {
     pub roots: Vec<std::path::PathBuf>,
 }
 
-/// Threads to show at first: the first that did something.
+/// Threads to show at first: the first that did a fair share of what the
+/// busiest did. A program's main thread may only wait for others.
 fn first_thread(timeline: &Timeline, profile: &Profile) -> Vec<usize> {
     if let Some(thread) = profile.comparison {
         return vec![thread];
     }
-    let mut tracks = timeline.tracks.iter().map(|track| track.thread);
-    match tracks.find(|&thread| profile.threads[thread].total() > 0.0) {
+    let total = |thread: usize| profile.threads[thread].total();
+    let tracks: Vec<usize> = timeline.tracks.iter().map(|track| track.thread).collect();
+    let most = tracks.iter().map(|&thread| total(thread)).fold(0.0, f64::max);
+    match tracks.into_iter().find(|&thread| total(thread) > 0.0 && total(thread) >= most / 4.0) {
         Some(thread) => vec![thread],
         None => (0..profile.threads.len()).collect(),
     }

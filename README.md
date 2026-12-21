@@ -20,13 +20,14 @@ programs.
 See [its page](https://luismbo.github.io/profv/) for more pictures, a
 video, and the terminal interface.
 
-![A stack chart of the main thread, with the phases that the program marked, under a timeline of three threads](https://luismbo.github.io/profv/images/stack-markers.png)
+![A flame graph of one of ripgrep's threads, under a timeline of its threads](https://luismbo.github.io/profv/images/flame.png)
 
-![A flame graph of a selected time range of the main thread](https://luismbo.github.io/profv/images/flame.png)
+![A stack chart of one of ripgrep's threads, opening and searching file after file](https://luismbo.github.io/profv/images/stack.png)
 
 ## Formats
 
-- Linux perf: `perf.data`, named with the binaries that ran, and the output
+- Linux perf: `perf.data`, with frame pointers or DWARF stacks
+  (`--call-graph dwarf`), named with the binaries that ran, and the output
   of `perf script`
 - The Firefox Profiler's, as Firefox and samply write
 - pprof, as Go writes
@@ -49,9 +50,15 @@ Wayland, xcb, fontconfig and FreeType (on Debian and Ubuntu:
 `libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev
 libfreetype-dev`).
 
-Try it with the profile in `demo/demo.eprof`:
+Try it with the profile in `demo/ripgrep.json.gz`, of ripgrep searching
+1 GB of Rust code (`demo/record.sh` records it):
 
-    profv gui demo/demo.eprof
+    profv gui demo/ripgrep.json.gz
+
+Or record your own program:
+
+    perf record -g ./my-program
+    profv gui perf.data
 
 ## Development
 

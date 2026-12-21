@@ -234,6 +234,13 @@ fn starts_with_the_first_thread() {
     assert_eq!(s.rows(), ["a* 8"]);
     s.keys("*");
     assert_eq!(s.rows().len(), 5);
+    // Not a main thread that mostly waits for others.
+    let mut p = profile();
+    for stack in &mut p.threads[0].stacks[1..] {
+        *stack = None;
+    }
+    let s = Screen::new(p, 1000.0, 600.0, false);
+    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [1]);
 }
 
 #[test]
@@ -900,7 +907,8 @@ fn pictures() {
 }
 
 /// Pictures of a tour of `profile` in `directory`, with a list of them and
-/// how long each is shown, for ffmpeg.
+/// how long each is shown, for ffmpeg: a selection that the call tree
+/// follows, and the flame graph, stack chart and function list.
 fn tour(profile: Profile, directory: &Path) {
     std::fs::create_dir_all(directory).unwrap();
     let mut s = Screen::new(profile, 1280.0, 800.0, true);
@@ -942,9 +950,7 @@ fn tour(profile: Profile, directory: &Path) {
     s.go(point(bounds.left() + px(600.0), bounds.top() + px(70.0)), false);
     frame(&mut s, 1.8);
     s.keys("3");
-    frame(&mut s, 1.8);
-    s.keys("5");
-    let last = frame(&mut s, 1.8);
+    let last = frame(&mut s, 2.5);
     // The last is listed again, or its time is lost.
     list.push_str(&format!("file '{last}'\n"));
     std::fs::write(directory.join("frames.txt"), list).unwrap();

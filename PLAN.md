@@ -35,8 +35,13 @@ It shows profiles that other programs record. It does not record them.
   `profv` and `profv-gui` for Linux (x86-64, ARM64), macOS (ARM64, x86-64)
   and Windows (x86-64).
 - The web page (`site/`, `site.yml`) is built on each push to main, with
-  pictures that the GUI draws off-screen, the TUI as HTML and the CLI's
-  reports, all of the demo profile, and published on GitHub Pages.
+  pictures and a video that the GUI draws off-screen, the TUI as HTML and
+  the CLI's reports, all of the demo profile, and published on GitHub
+  Pages. The demo, `demo/ripgrep.json.gz`, is ripgrep searching Cargo's
+  copies of crates, recorded with perf and DWARF stacks by
+  `demo/record.sh`, and saved named, without local folders, as CI has
+  neither the binaries nor the kernel. The GUI starts with the busiest
+  thread.
 
 ## Design
 
@@ -225,9 +230,13 @@ pinned, and code that uses it stays in the `gui` crate.
    since are not used. The kernel's functions come from /proc/kallsyms when
    it is the kernel that ran, and JIT compilers' from /tmp/perf-PID.map.
    Names are demangled for C++ and Rust. Each sample counts as one, as with
-   `perf script`. Not read: records compressed with `perf record -z`
-   (zstd), `--call-graph dwarf` stacks, which need unwinding, and
-   big-endian files.
+   `perf script`. Stacks of `--call-graph dwarf` are unwound from the
+   registers and the copy of the stack that each sample has, with the
+   rules of each binary's `.eh_frame` (through `.eh_frame_hdr`), or else
+   by frame pointers, for x86-64. CPU profiles say that each sample used
+   the CPU for an interval, at most since the sample before, so that
+   exporting them keeps their mode. Not read: records compressed with
+   `perf record -z` (zstd), and big-endian files.
    `asm FUNCTION` (or `disassemble`) shows its machine code with samples by
    instruction, as the Firefox Profiler's assembly view and `perf annotate`
    do, for x86 code, with `iced-x86` in Intel syntax. Functions know their
@@ -246,6 +255,7 @@ pinned, and code that uses it stays in the `gui` crate.
 
 - Old versions of the Firefox Profiler's format: its web page upgrades them,
   but we must read them ourselves.
-- Symbols for `perf.data`: binaries may be gone or changed, and those
-  without frame pointers need `--call-graph dwarf` and unwinding.
+- Symbols for `perf.data`: binaries may be gone or changed. Unwinding DWARF
+  stacks follows only the rules that compilers usually write (a CFA from
+  the stack or frame pointer), and only for x86-64.
 - The GUI is the largest part of the project.

@@ -31,7 +31,8 @@ pub fn demangle(name: &str) -> String {
     name.to_owned()
 }
 
-/// Functions by where they start, and where they end, if it is known.
+/// Functions by where they start, and where they end, if it is known, with
+/// their names as mangled: demangling all of a large library takes long.
 #[derive(Default)]
 struct Symbols(Vec<(u64, Option<u64>, String)>);
 
@@ -42,20 +43,20 @@ impl Symbols {
         Symbols(symbols)
     }
 
-    fn find(&self, address: u64) -> Option<&str> {
+    fn find(&self, address: u64) -> Option<String> {
         let i = self.0.partition_point(|symbol| symbol.0 <= address).checked_sub(1)?;
         let (start, size, name) = &self.0[i];
-        size.is_none_or(|size| size == 0 || address < start + size).then_some(name.as_str())
+        size.is_none_or(|size| size == 0 || address < start + size).then(|| demangle(name))
     }
 
     /// The function at `address`: where it starts and ends, and its name.
     /// One of unknown size ends where the next starts.
-    fn range(&self, address: u64) -> Option<(u64, u64, &str)> {
+    fn range(&self, address: u64) -> Option<(u64, u64, String)> {
         let i = self.0.partition_point(|symbol| symbol.0 <= address).checked_sub(1)?;
         let (start, size, name) = &self.0[i];
         let next = self.0.get(i + 1).map_or(start + 4096, |symbol| symbol.0);
         let end = size.filter(|&size| size != 0).map_or(next, |size| start + size);
-        (address < end).then_some((*start, end, name.as_str()))
+        (address < end).then(|| (*start, end, demangle(name)))
     }
 }
 
@@ -65,6 +66,86 @@ pub struct Image {
     segments: Vec<(u64, u64, u64)>,
     symbols: Symbols,
     dwarf: Option<addr2line::Context<Reader>>,
+    cfi: Option<Cfi>,
+}
+
+/// How to find the caller's frame from code at an address, for x86-64: the
+/// canonical frame address (CFA) is the stack or frame pointer plus an
+/// offset, and the return address and the caller's frame pointer were saved
+/// at offsets from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    pub cfa_from_bp: bool,
+    pub cfa_offset: i64,
+    /// `None` in the outermost frame.
+    pub ra: Option<i64>,
+    /// `None` if the frame pointer is the caller's still.
+    pub bp: Option<i64>,
+}
+
+/// The call frame information of a binary: its `.eh_frame`, and the table
+/// of `.eh_frame_hdr` to find what is of an address.
+struct Cfi {
+    eh_frame: (Vec<u8>, u64),
+    hdr: Option<(Vec<u8>, u64)>,
+    text: u64,
+}
+
+fn cfi_of(file: &object::File) -> Option<Cfi> {
+    if file.architecture() != object::Architecture::X86_64 || !file.is_little_endian() {
+        return None;
+    }
+    let section = |name: &str| {
+        let section = file.section_by_name(name)?;
+        Some((section.data().ok()?.to_vec(), section.address()))
+    };
+    let eh_frame = section(".eh_frame").filter(|(data, _)| !data.is_empty())?;
+    let text = file.section_by_name(".text").map_or(0, |s| s.address());
+    Some(Cfi { eh_frame, hdr: section(".eh_frame_hdr"), text })
+}
+
+impl Cfi {
+    fn rule(&self, address: u64) -> Option<Rule> {
+        use gimli::{
+            BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext,
+            UnwindSection, X86_64,
+        };
+        let mut bases = BaseAddresses::default().set_eh_frame(self.eh_frame.1).set_text(self.text);
+        let eh_frame = EhFrame::new(&self.eh_frame.0, LittleEndian);
+        let mut context = UnwindContext::new();
+        let fde = match &self.hdr {
+            Some((data, at)) => {
+                bases = bases.set_eh_frame_hdr(*at);
+                let hdr = EhFrameHdr::new(data, LittleEndian).parse(&bases, 8).ok()?;
+                hdr.table()?.fde_for_address(&eh_frame, &bases, address, EhFrame::cie_from_offset)
+            }
+            None => eh_frame.fde_for_address(&bases, address, EhFrame::cie_from_offset),
+        };
+        let row =
+            fde.ok()?.unwind_info_for_address(&eh_frame, &bases, &mut context, address).ok()?;
+        let (cfa_from_bp, cfa_offset) = match *row.cfa() {
+            CfaRule::RegisterAndOffset { register, offset } if register == X86_64::RSP => {
+                (false, offset)
+            }
+            CfaRule::RegisterAndOffset { register, offset } if register == X86_64::RBP => {
+                (true, offset)
+            }
+            _ => return None,
+        };
+        let offset = |register| match row.register(register) {
+            Some(RegisterRule::Offset(offset)) => Ok(Some(offset)),
+            None | Some(RegisterRule::SameValue) => Ok(None),
+            Some(RegisterRule::Undefined) => Err(()),
+            Some(_) => Err(()),
+        };
+        let ra = match row.register(X86_64::RA) {
+            Some(RegisterRule::Offset(offset)) => Some(offset),
+            Some(RegisterRule::Undefined) => None,
+            _ => return None,
+        };
+        let bp = offset(X86_64::RBP).ok()?;
+        Some(Rule { cfa_from_bp, cfa_offset, ra, bp })
+    }
 }
 
 /// Where debuggers look for the debugging information of `build_id`.
@@ -118,7 +199,7 @@ fn build_id_of(file: &object::File) -> Option<Vec<u8>> {
 fn symbols_of(file: &object::File) -> Vec<(u64, Option<u64>, String)> {
     let symbols = file.symbols().chain(file.dynamic_symbols());
     let code = symbols.filter(|s| s.kind() == SymbolKind::Text && s.address() != 0);
-    let named = code.filter_map(|s| Some((s.address(), Some(s.size()), demangle(s.name().ok()?))));
+    let named = code.filter_map(|s| Some((s.address(), Some(s.size()), s.name().ok()?.to_owned())));
     named.filter(|symbol| !symbol.2.is_empty()).collect()
 }
 
@@ -168,7 +249,9 @@ impl Image {
             symbols.extend(symbols_of(file));
         }
         let dwarf = files.iter().rev().find_map(|file| dwarf_of(file));
-        Some(Image { segments: segments.collect(), symbols: Symbols::new(symbols), dwarf })
+        // Copies for debugging have no .eh_frame, or an empty one.
+        let cfi = main.as_ref().and_then(cfi_of);
+        Some(Image { segments: segments.collect(), symbols: Symbols::new(symbols), dwarf, cfi })
     }
 
     /// The address in the binary that is at `offset` in its file.
@@ -178,8 +261,13 @@ impl Image {
         found.map(|&(start, _, address)| address + offset - start)
     }
 
+    /// How to find the caller of code at `address`, if the binary says.
+    pub fn rule(&self, address: u64) -> Option<Rule> {
+        self.cfi.as_ref()?.rule(address)
+    }
+
     /// The function at `address`: where it starts and ends, and its name.
-    pub fn function(&self, address: u64) -> Option<(u64, u64, &str)> {
+    pub fn function(&self, address: u64) -> Option<(u64, u64, String)> {
         self.symbols.range(address)
     }
 
@@ -210,8 +298,7 @@ impl Image {
             // without a name is left out.
             let count = found.len();
             for (i, (name, file, line)) in found.into_iter().enumerate() {
-                let name =
-                    if i + 1 == count { name.or_else(|| symbol.map(str::to_owned)) } else { name };
+                let name = if i + 1 == count { name.or_else(|| symbol.clone()) } else { name };
                 if let Some(name) = name {
                     places.push(Place { name, file, line });
                 }
@@ -293,7 +380,7 @@ pub fn perf_map(pid: u32) -> Option<impl Fn(u64) -> Option<String>> {
         }
     }
     let symbols = Symbols::new(symbols);
-    Some(move |address| symbols.find(address).map(str::to_owned))
+    Some(move |address| symbols.find(address))
 }
 
 #[cfg(test)]
