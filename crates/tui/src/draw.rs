@@ -101,16 +101,32 @@ impl App {
                 format!(" {name}: {count}, {selection}")
             }
             Place::Source => {
-                let listing = &self.source.as_ref().expect("the view has a function").listing;
+                let source = self.source.as_ref().expect("the view has a function");
+                let listing = &source.listing;
                 let func = &self.state.profile.funcs[listing.func as usize];
-                let file = match &listing.path {
-                    Some(path) => path.display().to_string(),
-                    None => func.file.clone().unwrap_or_else(|| "no file".into()),
+                let (what, file) = match source.shown_assembly() {
+                    Some(code) => {
+                        let library =
+                            func.library.map(|l| &self.state.profile.libraries[l as usize]);
+                        let file = match (&code.path, library) {
+                            (Some(path), _) => path.display().to_string(),
+                            (None, Some(library)) => library.path.clone(),
+                            (None, None) => "no binary".into(),
+                        };
+                        ("Assembly", file)
+                    }
+                    None => {
+                        let file = match &listing.path {
+                            Some(path) => path.display().to_string(),
+                            None => func.file.clone().unwrap_or_else(|| "no file".into()),
+                        };
+                        ("Source", file)
+                    }
                 };
                 let weight = self.state.weight_text(listing.annotation.total);
                 let percent = self.state.percent(listing.annotation.total);
                 format!(
-                    " Source of {} in {file}: {weight} ({percent:.1}%) of {}",
+                    " {what} of {} in {file}: {weight} ({percent:.1}%) of {}",
                     self.state.label(listing.func),
                     self.state.summary()
                 )
@@ -604,6 +620,42 @@ impl App {
         let weight = |weight: f64| {
             if weight == 0.0 { String::new() } else { self.state.weight_text(weight) }
         };
+        if let Some((code, cursor)) = source.assembly.as_ref().filter(|_| source.showing_assembly) {
+            let width = code
+                .rows
+                .iter()
+                .filter_map(|r| r.address)
+                .max()
+                .map_or(1, |a| format!("{a:x}").len())
+                + 2;
+            let rows = visible.map(|i| {
+                let row = &code.rows[i];
+                let selected = i == cursor.selected;
+                let Some(address) = row.address else {
+                    let numbers = format!(
+                        "{:>10} {:>10} ",
+                        weight(row.weights.own),
+                        weight(row.weights.total)
+                    );
+                    return self.row(selected, numbers, "", Span::styled(row.text.clone(), BOLD));
+                };
+                let line = row.source.as_deref().unwrap_or("");
+                let numbers = format!(
+                    "{:>10} {:>10} {:>width$} {line:>6}  ",
+                    weight(row.weights.own),
+                    weight(row.weights.total),
+                    format!("{address:#x}"),
+                );
+                let style = if row.weights.total == 0.0 { DIM } else { Style::new() };
+                self.row(selected, numbers, "", Span::styled(row.text.clone(), style))
+            });
+            let rows = rows.collect();
+            let columns = format!(
+                "{:>10} {:>10} {:>width$} {:>6}  Instruction",
+                "Self", "Total", "Address", "Line"
+            );
+            return (columns, rows);
+        }
         let rows = visible.map(|i| {
             let row = &source.listing.rows[i];
             let line = row.line.map_or("?".into(), |line| line.to_string());

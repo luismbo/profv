@@ -328,3 +328,15 @@ fn source() {
     assert!(missing.run("source main").unwrap().contains("Can't find nowhere.py: use --root"));
     assert!(missing.error("source main --addresses").contains("no addresses"));
 }
+
+#[test]
+fn asm() {
+    // Without a binary, it says why: disassembly itself is tested in formats.
+    let profile = File::new("main;f 3\nmain 1\n");
+    let text = profile.run("asm f").unwrap();
+    assert_eq!(text.lines().nth(1), Some("Its binary is unknown."));
+    let json = profile.json("disassemble main");
+    assert_eq!(json["function"]["total"], 4.0);
+    assert_eq!(json["problem"], "Its binary is unknown");
+    assert!(profile.error("asm nothing").contains("nothing"));
+}

@@ -460,6 +460,7 @@ impl Viewer {
                 };
             }
             Command::ViewSource => return self.toggle_source(),
+            Command::ViewAssembly => return self.toggle_assembly(),
             Command::CopyName => {
                 if let Some((func, ..)) = self.target() {
                     let name = self.state.profile.funcs[func as usize].name.clone();
@@ -557,7 +558,12 @@ impl Viewer {
                 // That would close the window by mistake.
                 "q" => None,
                 key => find(MAIN_MENU, self.tab.place(), key)
-                    .or_else(|| find(TRANSFORM_MENU, self.tab.place(), key)),
+                    .or_else(|| find(TRANSFORM_MENU, self.tab.place(), key))
+                    // The source box's own.
+                    .or_else(|| {
+                        let command = find(MAIN_MENU, Place::Source, key);
+                        command.filter(|&c| c == Command::ViewAssembly && self.source.is_some())
+                    }),
             };
             let Some(command) = command else { return };
             self.run(command, window, cx);

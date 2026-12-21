@@ -206,7 +206,7 @@ pinned, and code that uses it stays in the `gui` crate.
    the busiest line, and RET opens the editor at the line selected. In the
    GUI, `v` or a double click on a function opens it below the call tree or
    function list, as the Firefox Profiler does. Source files are also looked
-   for next to the profile. Still to do: disassembly.
+   for next to the profile.
    `perf.data` is read too, from files or `perf record -o -`, with its
    records put in order of time first, as perf writes them in rounds.
    Addresses are named from the binaries that ran, with `object` and
@@ -219,6 +219,19 @@ pinned, and code that uses it stays in the `gui` crate.
    `perf script`. Not read: records compressed with `perf record -z`
    (zstd), `--call-graph dwarf` stacks, which need unwinding, and
    big-endian files.
+   `asm FUNCTION` (or `disassemble`) shows its machine code with samples by
+   instruction, as the Firefox Profiler's assembly view and `perf annotate`
+   do, for x86 code, with `iced-x86` in Intel syntax. Functions know their
+   binary (`Profile::libraries`), from perf.data and pprof's mappings;
+   pprof's addresses are where it was loaded, and are turned into the
+   binary's own. The binary is looked for where it ran, then by name next
+   to the profile and in `--root`, then in perf's cache by build id. All of
+   the functions (symbols) that the samples are in are shown, so code
+   inlined elsewhere shows in its callers. Calls show the names of what
+   they call, and each instruction its line. In the TUI, `a` in the source
+   view switches to it; in the GUI, the Assembly button or `a`. Checked
+   against `perf script` and `go tool pprof -disasm`. Not yet: ARM code,
+   and the kernel's (it needs vmlinux).
 
 ## Risks
 

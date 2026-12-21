@@ -843,6 +843,8 @@ fn pictures() {
             })
         });
         s.picture(&directory.join("source.png"));
+        s.update(|_, cx| viewer.update(cx, |v, _| v.toggle_assembly()));
+        s.picture(&directory.join("assembly.png"));
         return;
     }
     let mut s = Screen::new(read(), 1280.0, 800.0, true);
@@ -949,4 +951,10 @@ fn source() {
     s.keys("v v");
     assert_eq!(source(&s), Some((0, vec![(2, 1.0, String::new())])));
     assert!(s.message().starts_with("Can't find "), "{}", s.message());
+    // Its machine code, which needs its binary, and back.
+    s.keys("a");
+    assert_eq!(s.message(), "Its binary is unknown");
+    assert!(s.read(|v| v.source.as_ref().is_some_and(|source| source.showing_assembly)));
+    s.keys("a");
+    assert!(s.read(|v| v.source.as_ref().is_some_and(|source| !source.showing_assembly)));
 }

@@ -1,7 +1,7 @@
 //! What the readers share.
 
 use anyhow::{Result, bail};
-use model::{Frame, FrameId, Func, FuncId, Profile, StackId};
+use model::{Frame, FrameId, Func, FuncId, Library, Profile, StackId};
 use std::collections::HashMap;
 
 /// A profile being read, whose functions and frames are unique.
@@ -10,6 +10,7 @@ pub struct Builder {
     pub profile: Profile,
     funcs: HashMap<Func, FuncId>,
     frames: HashMap<Frame, FrameId>,
+    libraries: HashMap<Library, u32>,
 }
 
 impl Builder {
@@ -21,6 +22,13 @@ impl Builder {
         self.profile.funcs.push(func.clone());
         self.funcs.insert(func, id);
         id
+    }
+
+    pub fn library(&mut self, library: Library) -> u32 {
+        *self.libraries.entry(library).or_insert_with_key(|library| {
+            self.profile.libraries.push(library.clone());
+            (self.profile.libraries.len() - 1) as u32
+        })
     }
 
     pub fn frame(&mut self, frame: Frame) -> FrameId {

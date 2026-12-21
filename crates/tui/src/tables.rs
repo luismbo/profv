@@ -1,6 +1,7 @@
 //! Lists: of functions, of callers and callees, and of things to choose.
 
 use crate::sandwich::Sandwich;
+use formats::assembly;
 use model::FuncId;
 use model::cursor::Cursor;
 use model::source::Listing;
@@ -56,23 +57,70 @@ impl Callers {
     }
 }
 
-/// The source of a function, with its samples by line.
+/// The source of a function, with its samples by line, or its machine
+/// code, with them by instruction.
 pub struct Source {
     pub listing: Listing,
     pub cursor: Cursor,
+    /// Its code, once it was shown, and whether it is.
+    pub assembly: Option<(assembly::Listing, Cursor)>,
+    pub showing_assembly: bool,
+}
+
+/// The cursor at `selected`, with some rows above it.
+fn at(selected: usize) -> Cursor {
+    Cursor { selected, top: selected.saturating_sub(8) }
 }
 
 impl Source {
     /// That of `func`, at its busiest line.
     pub fn new(state: &State, func: FuncId, roots: &[PathBuf]) -> Self {
         let listing = Listing::new(state, func, roots);
-        let selected = listing.hottest().unwrap_or(0);
-        Source { listing, cursor: Cursor { selected, top: selected.saturating_sub(8) } }
+        let cursor = at(listing.hottest().unwrap_or(0));
+        Source { listing, cursor, assembly: None, showing_assembly: false }
+    }
+
+    /// Show the code instead of the source, or the other way round.
+    pub fn toggle_assembly(&mut self, state: &State, roots: &[PathBuf]) {
+        self.showing_assembly = !self.showing_assembly;
+        if self.showing_assembly && self.assembly.is_none() {
+            let listing = assembly::Listing::new(state, self.listing.func, roots);
+            let cursor = at(listing.hottest().unwrap_or(0));
+            self.assembly = Some((listing, cursor));
+        }
+    }
+
+    /// The code, if it is shown.
+    pub fn shown_assembly(&self) -> Option<&assembly::Listing> {
+        self.assembly.as_ref().filter(|_| self.showing_assembly).map(|(listing, _)| listing)
+    }
+
+    /// The cursor of what is shown, and how many rows it has.
+    pub fn cursor(&mut self) -> (&mut Cursor, usize) {
+        match &mut self.assembly {
+            Some((listing, cursor)) if self.showing_assembly => (cursor, listing.rows.len()),
+            _ => (&mut self.cursor, self.listing.rows.len()),
+        }
+    }
+
+    /// The line of source of the selected row, if it is in the function's
+    /// file.
+    pub fn selected_line(&self) -> Option<u32> {
+        match &self.assembly {
+            Some((listing, cursor)) if self.showing_assembly => {
+                let row = listing.rows.get(cursor.selected)?;
+                row.source.as_deref()?.parse().ok()
+            }
+            _ => self.listing.rows.get(self.cursor.selected)?.line,
+        }
     }
 
     /// The same, after a change of the samples shown.
     pub fn update(&mut self, state: &State, roots: &[PathBuf]) {
         self.listing = Listing::new(state, self.listing.func, roots);
+        if let Some((listing, _)) = &mut self.assembly {
+            *listing = assembly::Listing::new(state, listing.func, roots);
+        }
     }
 }
 

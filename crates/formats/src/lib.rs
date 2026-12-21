@@ -3,6 +3,7 @@
 //! Each reader looks at the contents, and returns `None` if they are in
 //! another format, or an error if they are in its own but wrong.
 
+pub mod assembly;
 mod builder;
 mod chrome;
 mod eprof;

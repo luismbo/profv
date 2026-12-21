@@ -298,6 +298,7 @@ impl<'a> Mapper<'a> {
             group: string(self.strings, group).map(str::to_owned),
             file: string(self.strings, file).filter(|f| !f.is_empty()).map(str::to_owned),
             line: line.and_then(|line| u32::try_from(line).ok()),
+            library: None,
         });
         self.funcs[index] = Some(func);
         Ok(func)

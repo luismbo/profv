@@ -14,7 +14,7 @@ use crate::builder::Builder;
 use crate::perf::event_name;
 use crate::symbols::{Image, Kernel, Place, perf_map};
 use anyhow::{Context, Result, bail};
-use model::{Frame, Func, Kind, Mode, Profile, Thread};
+use model::{Frame, Func, Kind, Library, Mode, Profile, Thread};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -529,9 +529,23 @@ impl Namer {
     ) -> &[Frame] {
         if !self.frames.contains_key(&place) {
             let funcs = self.funcs(place, images);
+            let library = match place {
+                Where::Image(image, _) if !images[image].path.starts_with('[') => {
+                    let slot = &images[image];
+                    let hex = |id: &Vec<u8>| id.iter().map(|b| format!("{b:02x}")).collect();
+                    // Without the binary, addresses are offsets in its file.
+                    let found = slot.loaded.as_ref().is_some_and(Option::is_some);
+                    Some(builder.library(Library {
+                        path: slot.path.clone(),
+                        build_id: slot.build_id.as_ref().map(hex),
+                        loaded: (!found).then_some((0, 0)),
+                    }))
+                }
+                _ => None,
+            };
             let mut frames = Vec::new();
             for (func, line, address) in funcs.into_iter().rev() {
-                let id = builder.func(func);
+                let id = builder.func(Func { library, ..func });
                 if let Some(line) = line {
                     builder.saw_line(id, line);
                 }

@@ -60,6 +60,19 @@ pub struct Func {
     pub file: Option<String>,
     /// Where it starts, from 1.
     pub line: Option<u32>,
+    /// The binary that its code is in, in the profile's `libraries`.
+    pub library: Option<u32>,
+}
+
+/// A binary that code ran from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Library {
+    pub path: String,
+    /// In hexadecimal.
+    pub build_id: Option<String>,
+    /// If the addresses of frames are where it was in memory, and not its
+    /// own: where it was, and the offset of its file there.
+    pub loaded: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -197,6 +210,8 @@ pub struct Profile {
     pub range: Range<f64>,
     pub funcs: Vec<Func>,
     pub frames: Vec<Frame>,
+    /// The binaries of functions, if they are known.
+    pub libraries: Vec<Library>,
     /// Paths of frames, outermost first.
     pub stacks: PathTable,
     pub threads: Vec<Thread>,

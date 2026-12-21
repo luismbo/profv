@@ -12,7 +12,7 @@
 use crate::Options;
 use crate::builder::{Builder, unique};
 use anyhow::{Result, bail};
-use model::{Frame, Func, Kind, Mode, Profile, StackId, Thread, Unit};
+use model::{Frame, Func, Kind, Library, Mode, Profile, StackId, Thread, Unit};
 use std::collections::HashMap;
 
 /// A field of a message: its number, and its value.
@@ -109,6 +109,15 @@ struct Location {
     lines: Vec<(u64, u64)>,
 }
 
+/// Where a binary was in memory.
+#[derive(Default, Clone, Copy)]
+struct Mapping {
+    start: u64,
+    offset: u64,
+    file: u64,
+    build_id: u64,
+}
+
 #[derive(Default)]
 struct Function {
     name: u64,
@@ -120,8 +129,7 @@ struct Function {
 struct Pprof<'a> {
     types: Vec<(u64, u64)>,
     samples: Vec<Sample>,
-    /// Files of mappings, by id.
-    mappings: HashMap<u64, u64>,
+    mappings: HashMap<u64, Mapping>,
     /// That of the program itself, by convention the first.
     first_mapping: Option<u64>,
     locations: HashMap<u64, Location>,
@@ -183,15 +191,18 @@ fn parse(data: &[u8]) -> Option<Pprof<'_>> {
                 pprof.samples.push(sample);
             }
             3 => {
-                let (mut id, mut file) = (0, 0);
+                let (mut id, mut mapping) = (0, Mapping::default());
                 for (number, field) in fields(bytes(&field)?)? {
                     match number {
                         1 => id = int(&field),
-                        5 => file = int(&field),
+                        2 => mapping.start = int(&field),
+                        4 => mapping.offset = int(&field),
+                        5 => mapping.file = int(&field),
+                        6 => mapping.build_id = int(&field),
                         _ => {}
                     }
                 }
-                pprof.mappings.insert(id, file);
+                pprof.mappings.insert(id, mapping);
                 pprof.first_mapping = pprof.first_mapping.or(Some(id));
             }
             4 => {
@@ -306,12 +317,31 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                     let Some(location) = pprof.locations.get(&id) else {
                         bail!("there is no location {id}")
                     };
-                    let library = match pprof.mappings.get(&location.mapping) {
-                        Some(&file) if file != 0 => {
-                            let file = string(file)?;
+                    let mapping = pprof.mappings.get(&location.mapping).filter(|m| m.file != 0);
+                    let library = match mapping {
+                        Some(mapping) => {
+                            let file = string(mapping.file)?;
                             Some(file.rsplit('/').next().unwrap_or(&file).to_owned())
                         }
-                        _ => None,
+                        None => None,
+                    };
+                    let binary = match mapping {
+                        Some(mapping) => {
+                            let path = string(mapping.file)?;
+                            let id = (mapping.build_id != 0)
+                                .then(|| string(mapping.build_id))
+                                .transpose()?
+                                .filter(|id| !id.is_empty())
+                                .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()));
+                            (!path.starts_with('[')).then(|| {
+                                builder.library(Library {
+                                    path,
+                                    build_id: id,
+                                    loaded: Some((mapping.start, mapping.offset)),
+                                })
+                            })
+                        }
+                        None => None,
                     };
                     let lines = location.lines.len().max(1);
                     for line in (0..lines).rev() {
@@ -342,10 +372,12 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                                             group,
                                             file,
                                             line: start,
+                                            library: binary,
                                         };
                                         let func = builder.func(func);
                                         let line = (number != 0).then_some(number as u32);
-                                        Frame { func, line, address: None }
+                                        let address = Some(location.address).filter(|&a| a != 0);
+                                        Frame { func, line, address }
                                     }
                                     None => {
                                         let name = match &library {
@@ -358,6 +390,7 @@ pub fn read(data: &[u8], options: &Options) -> Result<Option<Profile>> {
                                             name,
                                             kind: Kind::Unknown,
                                             group: library.clone(),
+                                            library: binary,
                                             ..Func::default()
                                         };
                                         Frame {

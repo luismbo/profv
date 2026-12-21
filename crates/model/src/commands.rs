@@ -32,6 +32,7 @@ pub enum Command {
     CopyName,
     ViewSource,
     EditLine,
+    ViewAssembly,
     Export,
     SideGraphs,
     Filter,
@@ -216,6 +217,7 @@ pub const MAIN_MENU: &[Group] = &[
         place: Place::Source,
         items: &[
             item(&["RET", "SPC"], "edit at this line", Command::EditLine),
+            item(&["a"], "assembly or source", Command::ViewAssembly),
             item(&["u", "l"], "go back", Command::Back),
         ],
     },

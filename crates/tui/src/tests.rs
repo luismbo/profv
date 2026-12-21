@@ -766,6 +766,13 @@ fn describe_copy_and_view_source() {
     assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>(), ["4", "?", "(unknown", "line)"]);
     press(&mut app, "RET");
     assert!(app.message.contains("no file for main"));
+    // Its machine code, which needs its binary.
+    press(&mut app, "a");
+    assert_eq!(app.message, "Its binary is unknown");
+    let lines = screen(&mut app);
+    assert!(lines[0].starts_with(" Assembly of main in no binary: 4"), "{lines:?}");
+    press(&mut app, "a");
+    assert!(screen(&mut app)[0].starts_with(" Source of main"));
     press(&mut app, "q");
     assert_eq!(app.selected(), Some(func as FuncId));
     app.state.profile.funcs[func].file = Some("/nowhere/x.c".into());

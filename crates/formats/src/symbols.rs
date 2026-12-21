@@ -47,6 +47,16 @@ impl Symbols {
         let (start, size, name) = &self.0[i];
         size.is_none_or(|size| size == 0 || address < start + size).then_some(name.as_str())
     }
+
+    /// The function at `address`: where it starts and ends, and its name.
+    /// One of unknown size ends where the next starts.
+    fn range(&self, address: u64) -> Option<(u64, u64, &str)> {
+        let i = self.0.partition_point(|symbol| symbol.0 <= address).checked_sub(1)?;
+        let (start, size, name) = &self.0[i];
+        let next = self.0.get(i + 1).map_or(start + 4096, |symbol| symbol.0);
+        let end = size.filter(|&size| size != 0).map_or(next, |size| start + size);
+        (address < end).then_some((*start, end, name.as_str()))
+    }
 }
 
 /// An executable or library.
@@ -58,7 +68,7 @@ pub struct Image {
 }
 
 /// Where debuggers look for the debugging information of `build_id`.
-fn debug_files(build_id: &[u8]) -> Vec<PathBuf> {
+pub(crate) fn debug_files(build_id: &[u8]) -> Vec<PathBuf> {
     let hex: String = build_id.iter().map(|byte| format!("{byte:02x}")).collect();
     if hex.len() < 3 {
         return Vec::new();
@@ -166,6 +176,17 @@ impl Image {
         let mut segments = self.segments.iter();
         let found = segments.find(|&&(start, size, _)| offset >= start && offset < start + size);
         found.map(|&(start, _, address)| address + offset - start)
+    }
+
+    /// The function at `address`: where it starts and ends, and its name.
+    pub fn function(&self, address: u64) -> Option<(u64, u64, &str)> {
+        self.symbols.range(address)
+    }
+
+    /// The source file and line of the code at `address`, innermost.
+    pub fn line(&self, address: u64) -> Option<(Option<&str>, u32)> {
+        let location = self.dwarf.as_ref()?.find_location(address).ok()??;
+        Some((location.file, location.line.filter(|&line| line > 0)?))
     }
 
     /// The functions at `address`, innermost first, or none if it is

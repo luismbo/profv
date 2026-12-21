@@ -127,6 +127,7 @@ fn parse(path: &Path, data: &[Value]) -> Result<Profile> {
             group: text(property(properties, "group")),
             file: file.map(|file| directory.join(file).to_string_lossy().into_owned()),
             line: property(properties, "line").natural().map(|line| line as u32),
+            library: None,
         });
         funcs.push(builder.profile.funcs.len() as u32 - 1);
     }

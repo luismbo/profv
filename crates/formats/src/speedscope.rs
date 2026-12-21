@@ -107,8 +107,14 @@ pub fn read(text: &str) -> Result<Option<Profile>> {
         let shared = &file.shared.frames[i];
         let group = shared.file.as_ref().map(|file| file.rsplit('/').next().unwrap_or(file).into());
         let kind = if shared.name.starts_with('[') { Kind::Unknown } else { Kind::Code };
-        let func =
-            Func { name: shared.name.clone(), kind, group, file: shared.file.clone(), line: None };
+        let func = Func {
+            name: shared.name.clone(),
+            kind,
+            group,
+            file: shared.file.clone(),
+            line: None,
+            library: None,
+        };
         let func = builder.func(func);
         if let Some(line) = shared.line {
             builder.saw_line(func, line);

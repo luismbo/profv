@@ -142,7 +142,7 @@ fn stack_of(
             let file = (!frame.url.is_empty()).then(|| frame.url.clone());
             let group = file.as_ref().map(|url| url.rsplit('/').next().unwrap_or(url).to_owned());
             let line = frame.line_number.filter(|&line| line >= 0).map(|line| line as u32 + 1);
-            let func = builder.func(Func { name, kind, group, file, line: None });
+            let func = builder.func(Func { name, kind, group, file, line: None, library: None });
             if let Some(line) = line {
                 builder.saw_line(func, line);
             }

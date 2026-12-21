@@ -1,6 +1,6 @@
 //! The reports.
 
-use crate::args::{Callers, Command, Diff, Gui, Info, Input, Markers, Report, Source, Tree};
+use crate::args::{Asm, Callers, Command, Diff, Gui, Info, Input, Markers, Report, Source, Tree};
 use crate::output::*;
 use crate::selection::{find_function, open, parse_time, select, shown, shown_or_compared};
 use anyhow::{Context, Result, bail};
@@ -21,6 +21,7 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Tree(options) => tree(options, matches),
         Command::Callers(options) => callers(options, matches),
         Command::Source(options) => source(options, matches),
+        Command::Asm(options) => asm(options, matches),
         Command::Markers(options) => markers(options),
         Command::Diff(options) => diff(options, matches),
         Command::Export(options) => {
@@ -652,6 +653,122 @@ fn source(options: &Source, matches: &ArgMatches) -> Result<String> {
         let w = annotation.lines.get(&Some(line)).copied().unwrap_or_default();
         let text = source.get(line as usize - 1).copied().unwrap_or("");
         writeln!(out, "{:>10} {:>10}  {line:>5}  {text}", weight(w.own), weight(w.total))?;
+    }
+    Ok(out)
+}
+
+fn asm(options: &Asm, matches: &ArgMatches) -> Result<String> {
+    let shown = shown(&options.input, &options.samples, &options.stacks, matches)?;
+    let func = find_function(&shown.profile, &shown.labels, &options.function)?;
+    let roots = source_roots(&options.input.file, &options.root);
+    let listing = formats::assembly::Listing::new(&shown, func, &roots);
+    let annotation = &listing.annotation;
+    let name = &shown.labels[func as usize];
+    if annotation.total == 0.0 {
+        bail!("{name:?} is not in the samples shown");
+    }
+    let weight = |weight: f64| {
+        if weight == 0.0 { "-".to_owned() } else { weight_text(weight, shown.profile.unit) }
+    };
+    if options.input.json {
+        let mut value = json_start("asm", &options.input.file, &shown.profile);
+        value["shown"] = json_shown(&shown);
+        value["function"] = json_function(&shown, func);
+        value["function"]["total"] = json!(annotation.total);
+        value["binary"] = json!(listing.path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        value["problem"] = json!(listing.problem);
+        let mut functions: Vec<serde_json::Value> = Vec::new();
+        for row in &listing.rows {
+            match row.address {
+                None if row.weights == Default::default() => {
+                    let name = row.text.strip_suffix(':').unwrap_or(&row.text);
+                    functions.push(json!({"name": name, "instructions": []}));
+                }
+                address => {
+                    let instruction = json!({
+                        "address": address.map(|a| format!("{a:#x}")),
+                        "self": row.weights.own,
+                        "total": row.weights.total,
+                        "source": row.source,
+                        "text": address.map(|_| &row.text),
+                    });
+                    if address.is_none() {
+                        value["outside"] = instruction;
+                    } else if let Some(last) = functions.last_mut() {
+                        last["instructions"].as_array_mut().unwrap().push(instruction);
+                    }
+                }
+            }
+        }
+        value["functions"] = json!(functions);
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&shown.profile);
+    let share = 100.0 * annotation.total / shown.tree.weight.max(f64::MIN_POSITIVE);
+    writeln!(out, "{name}: {} of {} ({share:.1}%)", weight(annotation.total), shown.summary())?;
+    if let Some(problem) = &listing.problem {
+        let hint =
+            if problem.starts_with("Can't find") { ": use --root to say where it is" } else { "" };
+        writeln!(out, "{problem}{hint}.")?;
+        return Ok(out);
+    }
+    if let Some(path) = &listing.path {
+        writeln!(out, "{}", path.display())?;
+    }
+    // The instructions with samples, and some around them.
+    let shown_rows: Vec<bool> = match options.context {
+        None => vec![true; listing.rows.len()],
+        Some(context) => {
+            let mut shown = vec![false; listing.rows.len()];
+            for (i, row) in listing.rows.iter().enumerate() {
+                if row.address.is_none() {
+                    shown[i] = true;
+                } else if row.weights != Default::default() {
+                    let end = (i + context + 1).min(shown.len());
+                    shown[i.saturating_sub(context)..end].fill(true);
+                }
+            }
+            shown
+        }
+    };
+    let width =
+        listing.rows.iter().filter_map(|r| r.address).max().map_or(1, |a| format!("{a:x}").len());
+    writeln!(
+        out,
+        "\n{:>10} {:>10}  {:>w$}  {:>6}  Instruction",
+        "Self",
+        "Total",
+        "Address",
+        "Line",
+        w = width + 2
+    )?;
+    writeln!(out)?;
+    let mut skipped = false;
+    for (row, &show) in listing.rows.iter().zip(&shown_rows) {
+        if !show {
+            skipped = true;
+            continue;
+        }
+        if std::mem::take(&mut skipped) {
+            writeln!(out, "{:>10} {:>10}  {:>w$}", "", "", "…", w = width + 2)?;
+        }
+        let (own, total) = (weight(row.weights.own), weight(row.weights.total));
+        match row.address {
+            Some(address) => {
+                let address = format!("{address:#x}");
+                let line = row.source.as_deref().unwrap_or("");
+                writeln!(
+                    out,
+                    "{own:>10} {total:>10}  {address:>w$}  {line:>6}  {}",
+                    row.text,
+                    w = width + 2
+                )?;
+            }
+            None if row.weights == Default::default() => {
+                writeln!(out, "{:>10} {:>10}  {}", "", "", row.text)?
+            }
+            None => writeln!(out, "{own:>10} {total:>10}  {}", row.text)?,
+        }
     }
     Ok(out)
 }

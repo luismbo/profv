@@ -31,6 +31,9 @@ pub enum Command {
     Callers(Callers),
     /// Show where in its source a function spent its samples
     Source(Source),
+    /// Show where in its machine code a function spent its samples
+    #[command(visible_alias = "disassemble")]
+    Asm(Asm),
     /// Show what markers recorded, such as garbage collections
     Markers(Markers),
     /// Compare two profiles, such as before and after a change
@@ -215,6 +218,28 @@ pub struct Source {
     /// List samples by address of code instead
     #[arg(long)]
     pub addresses: bool,
+}
+
+#[derive(Args)]
+#[command(after_help = "An instruction's own samples are those where the function was running \
+    there, and its total ones those where it was there, running or calling. The binary is looked \
+    for where it ran, then by its name next to the profile and in each --root, then in perf's \
+    cache of binaries (~/.debug). Only x86 code is disassembled.")]
+pub struct Asm {
+    #[command(flatten)]
+    pub input: Input,
+    /// The function
+    pub function: String,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Show only this many instructions around those with samples
+    #[arg(short = 'C', long, value_name = "N")]
+    pub context: Option<usize>,
+    /// A folder to look for binaries in
+    #[arg(long, value_name = "DIR")]
+    pub root: Vec<PathBuf>,
 }
 
 #[derive(Args)]

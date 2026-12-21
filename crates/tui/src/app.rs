@@ -146,7 +146,7 @@ impl App {
     /// their own.
     pub fn cursor(&mut self) -> (&mut Cursor, usize) {
         if let (Place::Source, Some(source)) = (self.place, &mut self.source) {
-            return (&mut source.cursor, source.listing.rows.len());
+            return source.cursor();
         }
         match (self.place, &mut self.callers) {
             (Place::FunctionList, _) => (&mut self.functions.cursor, self.functions.rows.len()),
@@ -553,11 +553,19 @@ impl App {
                         };
                     }
                     Some(path) => {
-                        let row = source.listing.rows.get(source.cursor.selected);
                         let file = path.to_string_lossy().into_owned();
-                        self.request =
-                            Some(Request::Edit { file, line: row.and_then(|row| row.line) });
+                        self.request = Some(Request::Edit { file, line: source.selected_line() });
                     }
+                }
+            }
+            Command::ViewAssembly => {
+                let Some(source) = self.source.as_mut().filter(|_| self.place == Place::Source)
+                else {
+                    return;
+                };
+                source.toggle_assembly(&self.state, &self.roots);
+                if let Some(problem) = source.shown_assembly().and_then(|l| l.problem.as_ref()) {
+                    self.message = problem.clone();
                 }
             }
             Command::Export => self.ask(Ask::Export, Some(self.export.clone())),

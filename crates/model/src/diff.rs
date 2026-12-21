@@ -177,12 +177,26 @@ pub fn merge(old: Profile, new: Profile) -> Profile {
             profile.find_starts();
         }
         let origin = profile.range.start;
+        let library_ids: Vec<u32> = profile
+            .libraries
+            .iter()
+            .map(|library| {
+                let found = merged.libraries.iter().position(|l| l == library);
+                found.unwrap_or_else(|| {
+                    merged.libraries.push(library.clone());
+                    merged.libraries.len() - 1
+                }) as u32
+            })
+            .collect();
         let func_ids: Vec<FuncId> = profile
             .funcs
             .iter()
             .map(|func| {
-                *funcs.entry(func.clone()).or_insert_with(|| {
-                    merged.funcs.push(func.clone());
+                // Builds of a program differ, but their functions are the
+                // same: the binary is that of the first.
+                let library = func.library.map(|l| library_ids[l as usize]);
+                *funcs.entry(Func { library: None, ..func.clone() }).or_insert_with(|| {
+                    merged.funcs.push(Func { library, ..func.clone() });
                     (merged.funcs.len() - 1) as FuncId
                 })
             })
