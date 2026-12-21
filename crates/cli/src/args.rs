@@ -29,6 +29,8 @@ pub enum Command {
     Tree(Tree),
     /// Show who called a function, and what it called
     Callers(Callers),
+    /// Show where in its source a function spent its samples
+    Source(Source),
     /// Show what markers recorded, such as garbage collections
     Markers(Markers),
     /// Compare two profiles, such as before and after a change
@@ -189,6 +191,30 @@ pub struct Tree {
     /// Show this many lines, or 0 for all
     #[arg(short = 'n', long, value_name = "N", default_value_t = 200)]
     pub limit: usize,
+}
+
+#[derive(Args)]
+#[command(after_help = "A line's own samples are those where the function was running there, \
+    and its total ones those where it was there, running or calling. The source file is looked \
+    for as the profile names it, then next to the profile, then in each --root.")]
+pub struct Source {
+    #[command(flatten)]
+    pub input: Input,
+    /// The function
+    pub function: String,
+    #[command(flatten)]
+    pub samples: Samples,
+    #[command(flatten)]
+    pub stacks: Stacks,
+    /// Show this many lines around those with samples
+    #[arg(short = 'C', long, value_name = "N", default_value_t = 3)]
+    pub context: usize,
+    /// A folder to look for source files in
+    #[arg(long, value_name = "DIR")]
+    pub root: Vec<PathBuf>,
+    /// List samples by address of code instead
+    #[arg(long)]
+    pub addresses: bool,
 }
 
 #[derive(Args)]

@@ -1,6 +1,6 @@
 //! The reports.
 
-use crate::args::{Callers, Command, Diff, Gui, Info, Input, Markers, Report, Tree};
+use crate::args::{Callers, Command, Diff, Gui, Info, Input, Markers, Report, Source, Tree};
 use crate::output::*;
 use crate::selection::{find_function, open, parse_time, select, shown, shown_or_compared};
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,7 @@ pub fn run(command: &Command, matches: &ArgMatches) -> Result<String> {
         Command::Report(options) => report(options, matches),
         Command::Tree(options) => tree(options, matches),
         Command::Callers(options) => callers(options, matches),
+        Command::Source(options) => source(options, matches),
         Command::Markers(options) => markers(options),
         Command::Diff(options) => diff(options, matches),
         Command::Export(options) => {
@@ -546,6 +547,120 @@ fn tree(options: &Tree, matches: &ArgMatches) -> Result<String> {
     }
     if !notes.is_empty() {
         writeln!(out, "\nSubtrees left out: {}", notes.join(", "))?;
+    }
+    Ok(out)
+}
+
+/// Where the source file `name` is, as a profile at `profile` names it.
+fn find_source(
+    name: &str,
+    profile: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let name = name.strip_prefix("file://").unwrap_or(name);
+    let path = std::path::Path::new(name);
+    let mut places = vec![path.to_path_buf()];
+    // Relative to them, or else by its name alone.
+    let relative = path.strip_prefix("/").unwrap_or(path);
+    let folder = profile.parent().filter(|folder| !folder.as_os_str().is_empty());
+    for root in folder.into_iter().chain(roots.iter().map(|root| root.as_path())) {
+        places.push(root.join(relative));
+        places.extend(path.file_name().map(|name| root.join(name)));
+    }
+    places.into_iter().find(|place| place.is_file())
+}
+
+fn source(options: &Source, matches: &ArgMatches) -> Result<String> {
+    let shown = shown(&options.input, &options.samples, &options.stacks, matches)?;
+    let func = find_function(&shown.profile, &shown.labels, &options.function)?;
+    let annotation = model::source::annotate(&shown, func);
+    let name = &shown.labels[func as usize];
+    if annotation.total == 0.0 {
+        bail!("{name:?} is not in the samples shown");
+    }
+    let file = shown.profile.funcs[func as usize].file.clone();
+    let found =
+        file.as_deref().and_then(|file| find_source(file, &options.input.file, &options.root));
+    let text = found.as_ref().and_then(|path| std::fs::read_to_string(path).ok());
+    let source: Vec<&str> = text.as_deref().map(|text| text.lines().collect()).unwrap_or_default();
+    let weight = |weight: f64| {
+        if weight == 0.0 { "-".to_owned() } else { weight_text(weight, shown.profile.unit) }
+    };
+    if options.input.json {
+        let mut value = json_start("source", &options.input.file, &shown.profile);
+        value["shown"] = json_shown(&shown);
+        value["function"] = json_function(&shown, func);
+        value["function"]["total"] = json!(annotation.total);
+        value["sourceFile"] = json!(found.map(|path| path.to_string_lossy().into_owned()));
+        value["lines"] = annotation
+            .lines
+            .iter()
+            .map(|(line, w)| {
+                let text = line.and_then(|line| source.get(line as usize - 1));
+                json!({"line": line, "self": w.own, "total": w.total, "text": text})
+            })
+            .collect();
+        value["addresses"] = annotation
+            .addresses
+            .iter()
+            .map(|(address, w)| json!({"address": format!("{address:#x}"), "self": w.own, "total": w.total}))
+            .collect();
+        return Ok(json_text(&value));
+    }
+    let mut out = warnings(&shown.profile);
+    let share = 100.0 * annotation.total / shown.tree.weight.max(f64::MIN_POSITIVE);
+    writeln!(out, "{name}: {} of {} ({share:.1}%)", weight(annotation.total), shown.summary())?;
+    if options.addresses {
+        if annotation.addresses.is_empty() {
+            bail!("this profile has no addresses of code");
+        }
+        writeln!(out, "\n{:>10} {:>10}  Address", "Self", "Total")?;
+        for (address, w) in &annotation.addresses {
+            writeln!(out, "{:>10} {:>10}  {address:#x}", weight(w.own), weight(w.total))?;
+        }
+        return Ok(out);
+    }
+    match (&file, &found, text.is_some()) {
+        (None, ..) => writeln!(out, "Its source file is unknown.")?,
+        (Some(file), None, _) => {
+            writeln!(out, "Can't find {file}: use --root to say where it is.")?
+        }
+        (Some(_), Some(path), false) => writeln!(out, "Can't read {}.", path.display())?,
+        (Some(_), Some(path), true) => writeln!(out, "{}", path.display())?,
+    }
+    writeln!(out, "\n{:>10} {:>10}  {:>5}", "Self", "Total", "Line")?;
+    if let Some(w) = annotation.lines.get(&None) {
+        writeln!(out, "{:>10} {:>10}  {:>5}  (unknown line)", weight(w.own), weight(w.total), "?")?;
+    }
+    let known: Vec<u32> = annotation.lines.keys().flatten().copied().collect();
+    if source.is_empty() {
+        for line in known {
+            let w = annotation.lines[&Some(line)];
+            writeln!(out, "{:>10} {:>10}  {line:>5}", weight(w.own), weight(w.total))?;
+        }
+        return Ok(out);
+    }
+    // The lines with samples, and some around them.
+    let context = options.context as u32;
+    let mut shown_lines: Vec<u32> = Vec::new();
+    for &line in &known {
+        let start = line.saturating_sub(context).max(1);
+        let end = (line + context).min(source.len() as u32);
+        for line in start..=end {
+            if shown_lines.last().is_none_or(|&last| line > last) {
+                shown_lines.push(line);
+            }
+        }
+    }
+    let mut last = None;
+    for line in shown_lines {
+        if last.is_some_and(|last| line > last + 1) {
+            writeln!(out, "{:>10} {:>10}  {:>5}", "", "", "…")?;
+        }
+        last = Some(line);
+        let w = annotation.lines.get(&Some(line)).copied().unwrap_or_default();
+        let text = source.get(line as usize - 1).copied().unwrap_or("");
+        writeln!(out, "{:>10} {:>10}  {line:>5}  {text}", weight(w.own), weight(w.total))?;
     }
     Ok(out)
 }

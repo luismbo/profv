@@ -8,9 +8,14 @@ struct File(PathBuf);
 
 impl File {
     fn new(contents: &str) -> Self {
+        Self::ending(contents, "")
+    }
+
+    /// A file whose name ends in `end`.
+    fn ending(contents: &str, end: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("prof-test-{}-{n}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("prof-test-{}-{n}{end}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         File(path)
     }
@@ -301,4 +306,24 @@ fn web() {
     // Others don't know where it is.
     assert!(ask("GET /profile.json HTTP/1.1\r\n\r\n".into()).starts_with("HTTP/1.1 404"));
     assert_eq!(thread.join().unwrap(), 1);
+}
+
+#[test]
+fn source() {
+    let code = File::ending("def main():\n    load()\n    work()\n\ndef work():\n    pass\n", ".py");
+    let name = code.0.file_name().unwrap().to_str().unwrap().to_owned();
+    let profile = File::new(&format!(
+        "main ({name}:2);load (b.py:9) 1\nmain ({name}:3);work ({name}:6) 3\nmain ({name}:3) 1\n"
+    ));
+    let text = profile.run("source main -C 0").unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines[1], code.0.to_str().unwrap());
+    assert_eq!(lines[4].split_whitespace().collect::<Vec<_>>(), ["-", "1", "2", "load()"]);
+    assert_eq!(lines[5].split_whitespace().collect::<Vec<_>>(), ["1", "4", "3", "work()"]);
+    let json = profile.json("source work");
+    assert_eq!(json["lines"][0]["text"], "    pass");
+    assert_eq!(json["lines"][0]["self"], 3.0);
+    let missing = File::new("main (nowhere.py:2);f (nowhere.py:5) 1\n");
+    assert!(missing.run("source main").unwrap().contains("Can't find nowhere.py: use --root"));
+    assert!(missing.error("source main --addresses").contains("no addresses"));
 }

@@ -199,6 +199,12 @@ pinned, and code that uses it stays in the `gui` crate.
    opens `profiler.firefox.com/from-url/...` in the browser, as samply does.
    It loads in Chromium 147 (headless, with its check of local network
    access off, as it can't ask), with the eprof demo's three threads.
+   `source FUNCTION` shows the lines of its source with their own and total
+   samples, and some lines around them (`-C`); recursion counts once. The
+   file is looked for as named, next to the profile, then in each `--root`.
+   `--addresses` lists samples by address of code instead, for formats that
+   record them (perf, Firefox). Still to do: a source view in the TUI and
+   GUI, and disassembly.
 
 ## Risks
 

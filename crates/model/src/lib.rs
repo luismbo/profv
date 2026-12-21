@@ -14,6 +14,7 @@ pub mod inverted;
 pub mod layout;
 pub mod markers;
 pub mod paths;
+pub mod source;
 pub mod stack;
 pub mod state;
 pub mod stats;
