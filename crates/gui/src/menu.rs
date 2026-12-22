@@ -72,16 +72,22 @@ impl Viewer {
                 vec![
                     vec![
                         (Action::OnlyTrack(i), format!("Only show “{name}”")),
-                        (Action::ToggleTrack(i), format!("Hide “{name}”")),
+                        (
+                            Action::ToggleTrack(i),
+                            match tracks[i].parent {
+                                true => format!("Hide “{name}” and its process"),
+                                false => format!("Hide “{name}”"),
+                            },
+                        ),
                     ],
                     vec![all],
                 ]
             }
             _ => {
-                let items = tracks.iter().enumerate().map(|(i, track)| {
-                    let mark = if track.hidden { "    " } else { "✓  " };
-                    (Action::ToggleTrack(i), format!("{mark}{}", track.long_title(tracks)))
-                });
+                // Those of a process under its first, as in the timeline.
+                let items = tracks.iter().enumerate();
+                let items =
+                    items.map(|(i, track)| (Action::ToggleTrack(i), track.long_title(tracks)));
                 vec![items.collect(), vec![all]]
             }
         }
@@ -165,6 +171,15 @@ impl Viewer {
             }
             let (hovered, hovered_text) = (theme.focused_row, theme.focused_text);
             for (i, (action, text)) in items.into_iter().enumerate() {
+                // In the menu of tracks, whether it is shown and of a process
+                // above.
+                let tracks_item = match (menu.kind, action) {
+                    (MenuKind::Tracks, Action::ToggleTrack(i)) => {
+                        let track = &self.timeline.tracks[i];
+                        Some((!track.hidden, track.local()))
+                    }
+                    _ => None,
+                };
                 let key = match action {
                     Action::Run(command) => key_of(command),
                     _ => "",
@@ -178,6 +193,17 @@ impl Viewer {
                     .py(px(2.0))
                     .whitespace_nowrap()
                     .hover(move |this| this.bg(hovered).text_color(hovered_text))
+                    .when_some(tracks_item, |this, (shown, local)| {
+                        // Ticked if shown, under its process if of one.
+                        this.justify_start()
+                            .gap(px(0.0))
+                            .child(div().w(px(18.0)).flex_none().child(if shown {
+                                "✓"
+                            } else {
+                                ""
+                            }))
+                            .when(local, |this| this.child(div().w(px(18.0)).flex_none()))
+                    })
                     .child(div().truncate().child(text))
                     .child(div().flex_none().opacity(0.7).child(key))
                     .on_click(cx.listener(move |this, _, window, cx| {

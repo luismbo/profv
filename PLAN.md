@@ -226,7 +226,11 @@ pinned, and code that uses it stays in the `gui` crate.
    zoom into or select a marker's time. A sidebar, open at first for the call
    tree, has the details of the call node or function selected, by category.
    The timeline has tooltips with the stack of each sample, and tracks can be
-   hidden, from its menu of tracks or that of each one. The stack chart can
+   hidden, from its menu of tracks or that of each one. As in the Firefox
+   Profiler, threads are grouped by process: the first track of a process
+   (its main thread) has a triangle that folds away the others, which are
+   under it in the timeline and in the menu of tracks; hiding it hides them,
+   and showing one of them shows it. The stack chart can
    show the markers of its thread above, with "Show markers" or `e`, and the
    marker table has a sidebar with the marker selected; the sidebar's left
    side can be dragged to change its width. Still to do: trying it all on a
@@ -320,7 +324,7 @@ pinned, and code that uses it stays in the `gui` crate.
    `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
    `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
    Not yet: Firefox's own format,
-   naming code with a symbol server, threads grouped by process, allocations,
+   naming code with a symbol server, allocations,
    and transforms by category, own samples or markers.
 
 ## Risks

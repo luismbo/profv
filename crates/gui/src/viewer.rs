@@ -656,6 +656,10 @@ impl Viewer {
                 self.click_track(track, e.modifiers.control || e.modifiers.platform);
                 None
             }
+            Spot::Twisty(track) => {
+                self.collapse_process(track, !self.timeline.tracks[track].collapsed);
+                None
+            }
             Spot::TracksButton => {
                 if self.timeline.tracks.len() > 1 {
                     let below = gpui::point(e.position.x, self.timeline.bounds.top() + px(RULER));
@@ -668,28 +672,60 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Hide `track`, or show it again. One is always shown.
-    pub fn hide_track(&mut self, track: usize, hidden: bool) {
-        let shown = self.timeline.tracks.iter().filter(|track| !track.hidden).count();
-        if hidden && shown == 1 {
-            self.message = Some("This is the only track shown".into());
-            return;
+    /// Hide `track`, with the others of its process if it is the first, or
+    /// show it again, with the first of its process. One is always shown.
+    pub fn hide_track(&mut self, track: usize, hide: bool) {
+        let before: Vec<_> = self.timeline.tracks.iter().map(|t| (t.hide, t.collapsed)).collect();
+        let tracks = &mut self.timeline.tracks;
+        tracks[track].hide = hide;
+        if let Some(head) = tracks[track].head.filter(|_| !hide) {
+            tracks[head].hide = false;
+            tracks[head].collapsed = false;
         }
-        self.timeline.tracks[track].hidden = hidden;
-        self.after_hiding();
+        self.settle_tracks(before);
     }
 
+    /// Fold away the tracks of the process of `head`, or show them again.
+    pub fn collapse_process(&mut self, head: usize, collapsed: bool) {
+        let before: Vec<_> = self.timeline.tracks.iter().map(|t| (t.hide, t.collapsed)).collect();
+        self.timeline.tracks[head].collapsed = collapsed;
+        self.settle_tracks(before);
+    }
+
+    /// Show only `only`, and the first track of its process.
     pub fn only_track(&mut self, only: usize) {
+        let head = self.timeline.tracks[only].head;
         for (i, track) in self.timeline.tracks.iter_mut().enumerate() {
-            track.hidden = i != only;
+            track.hide = i != only && Some(i) != head;
+            if Some(i) == head {
+                track.collapsed = false;
+            }
         }
+        self.timeline.settle();
         self.after_hiding();
     }
 
     pub fn show_all_tracks(&mut self) {
         for track in &mut self.timeline.tracks {
-            track.hidden = false;
+            track.hide = false;
+            track.collapsed = false;
         }
+        self.timeline.settle();
+    }
+
+    /// Hide what was chosen, unless it would leave no track shown: then go
+    /// back to what was `before`.
+    fn settle_tracks(&mut self, before: Vec<(bool, bool)>) {
+        self.timeline.settle();
+        if self.timeline.tracks.iter().all(|track| track.hidden) {
+            for (track, (hide, collapsed)) in self.timeline.tracks.iter_mut().zip(before) {
+                (track.hide, track.collapsed) = (hide, collapsed);
+            }
+            self.timeline.settle();
+            self.message = Some("This is the only track shown".into());
+            return;
+        }
+        self.after_hiding();
     }
 
     /// Show only threads of tracks that are shown, or the first of those.
@@ -947,7 +983,9 @@ impl Viewer {
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
                     let full = &this.state.profile.range;
-                    if let Spot::Label(track) = this.timeline.spot(full, e.position) {
+                    if let Spot::Label(track) | Spot::Twisty(track) =
+                        this.timeline.spot(full, e.position)
+                    {
                         this.open_menu_of(e.position, MenuKind::Track(track));
                         cx.notify();
                     }

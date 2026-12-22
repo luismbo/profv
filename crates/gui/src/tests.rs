@@ -756,16 +756,40 @@ fn hiding_tracks() {
             })
         })
     };
+    let hidden =
+        |s: &Screen| s.read(|v| v.timeline.tracks.iter().map(|t| t.hidden).collect::<Vec<_>>());
+    let threads = |s: &Screen| s.read(|v| v.state.selection().threads.clone());
+    // The first of a process hides the others of it, and the thread shown
+    // was hidden: another is shown.
     run(&mut s, &|v| v.hide_track(0, true));
-    // The thread shown was hidden: another is shown.
-    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [1]);
-    assert!(s.in_track(1, 0.5).y - bounds.top() < px(40.0));
+    assert_eq!(hidden(&s), [true, true, false]);
+    assert_eq!(threads(&s), [2]);
+    assert!(s.in_track(2, 0.5).y - bounds.top() < px(40.0));
+    // Showing one of the process shows its first too.
+    run(&mut s, &|v| v.hide_track(1, false));
+    assert_eq!(hidden(&s), [false, false, false]);
     run(&mut s, &|v| v.only_track(2));
-    assert_eq!(s.read(|v| v.state.selection().threads.clone()), [2]);
+    assert_eq!(threads(&s), [2]);
     run(&mut s, &|v| v.hide_track(2, true));
     assert_eq!(s.message(), "This is the only track shown");
+    assert_eq!(hidden(&s), [true, true, false]);
+    // With the first of a process, the one under it.
+    run(&mut s, &|v| v.only_track(1));
+    assert_eq!(hidden(&s), [false, false, true]);
     run(&mut s, &|v| v.show_all_tracks());
     assert!(s.read(|v| v.timeline.tracks.iter().all(|t| !t.hidden)));
+    // The triangle by its name folds the tracks of a process away.
+    let full = s.read(|v| v.state.profile.range.clone());
+    let twisty = point(bounds.left() + px(8.0), s.in_track(0, 0.5).y);
+    assert_eq!(s.read(|v| v.timeline.spot(&full, twisty)), Spot::Twisty(0));
+    s.click(twisty);
+    assert_eq!(hidden(&s), [false, true, false]);
+    assert!(s.read(|v| v.timeline.tracks[0].collapsed));
+    s.click(twisty);
+    assert_eq!(hidden(&s), [false, false, false]);
+    // Not of the others, that have none under them.
+    let label = point(bounds.left() + px(8.0), s.in_track(2, 0.5).y);
+    assert_eq!(s.read(|v| v.timeline.spot(&full, label)), Spot::Label(2));
 }
 
 #[test]

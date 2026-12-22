@@ -24,6 +24,8 @@ pub const LABELS: f32 = 150.0;
 /// To the right of the tracks, for their scroll bar.
 pub const MARGIN: f32 = 15.0;
 const INDENT: f32 = 15.0;
+/// The width of what folds a process, left of its name.
+const TWISTY: f32 = 18.0;
 const TRACK: f32 = 44.0;
 const MARKERS: f32 = 26.0;
 /// The height of a band of screenshots.
@@ -52,14 +54,22 @@ pub struct Track {
     /// Or else the thread's requests over the network, or its messages to
     /// other threads.
     requests: Option<Requests>,
-    /// Whether it belongs to the process of a track above.
-    local: bool,
+    /// The first track of its process, if it is another: it is drawn
+    /// under that, and hidden with it.
+    pub head: Option<usize>,
+    /// Whether the tracks of its process under it are folded away.
+    pub collapsed: bool,
+    /// Whether there are tracks of its process under it.
+    pub parent: bool,
     title: String,
     details: Option<String>,
     /// Those to show above the graph.
     markers: Vec<Range<f64>>,
     /// The screenshots of each window of its process, in bands at the top.
     shots: Vec<Vec<usize>>,
+    /// Whether one chose to hide it.
+    pub hide: bool,
+    /// Whether it is hidden, as it or its process was chosen to be.
     pub hidden: bool,
 }
 
@@ -76,6 +86,11 @@ impl Track {
 
     fn shots_height(&self) -> f32 {
         SHOTS * self.shots.len() as f32
+    }
+
+    /// Whether it belongs to the process of a track above.
+    pub fn local(&self) -> bool {
+        self.head.is_some()
     }
 
     pub fn title(&self) -> &str {
@@ -160,18 +175,22 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
     }
     let mut tracks = Vec::new();
     for threads in processes {
+        let head = tracks.len();
         for (place, &i) in threads.iter().enumerate() {
             let thread = &profile.threads[i];
             let details = thread.pid.as_ref().filter(|_| place == 0);
             tracks.push(Track {
                 thread: i,
-                local: place > 0,
+                head: (place > 0).then_some(head),
+                collapsed: false,
+                parent: false,
                 title: thread.name.clone(),
                 details: details.map(|pid| format!("PID: {pid}")),
                 counter: None,
                 requests: None,
                 markers: Vec::new(),
                 shots: Vec::new(),
+                hide: false,
                 hidden: false,
             });
             // As in the Firefox Profiler, those of messages are hidden at
@@ -182,11 +201,14 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                         thread: i,
                         counter: None,
                         requests: Some(requests),
-                        local: true,
+                        head: Some(head),
+                        collapsed: false,
+                        parent: false,
                         title: title.into(),
                         details: None,
                         markers: Vec::new(),
                         shots: Vec::new(),
+                        hide: kind == MarkerKind::Ipc,
                         hidden: kind == MarkerKind::Ipc,
                     });
                 }
@@ -199,14 +221,22 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                     thread: counter.thread,
                     counter: Some(i),
                     requests: None,
-                    local: true,
+                    head: Some(head),
+                    collapsed: false,
+                    parent: false,
                     title: counter.name.clone(),
                     details: None,
                     markers: Vec::new(),
                     shots: Vec::new(),
+                    hide: false,
                     hidden: false,
                 });
             }
+        }
+    }
+    for i in 0..tracks.len() {
+        if let Some(head) = tracks[i].head {
+            tracks[head].parent = true;
         }
     }
     // In the first track of the process that drew them.
@@ -414,6 +444,8 @@ pub enum Spot {
     /// An index into the tracks.
     Graph(usize),
     Label(usize),
+    /// What folds the tracks of a process, or unfolds them.
+    Twisty(usize),
     /// What chooses which tracks to show.
     TracksButton,
     ScrollBar,
@@ -604,6 +636,11 @@ impl Timeline {
         if tracks.contains(&at) {
             return match self.track_at(at.y) {
                 Some(track) if in_plot => Spot::Graph(track),
+                Some(track)
+                    if self.tracks[track].parent && at.x < self.bounds.left() + px(TWISTY) =>
+                {
+                    Spot::Twisty(track)
+                }
                 Some(track) if at.x < plot.left() => Spot::Label(track),
                 _ => Spot::Nothing,
             };
@@ -679,6 +716,16 @@ impl Timeline {
         self.selection = None;
         if length < all {
             self.select(full, start, start + length);
+        }
+    }
+
+    /// Hide the tracks that were chosen to be, and those of processes
+    /// hidden or folded.
+    pub fn settle(&mut self) {
+        for i in 0..self.tracks.len() {
+            let head = self.tracks[i].head.map(|head| &self.tracks[head]);
+            let hidden = self.tracks[i].hide || head.is_some_and(|h| h.hide || h.collapsed);
+            self.tracks[i].hidden = hidden;
         }
     }
 
@@ -822,8 +869,8 @@ impl Timeline {
         let font = window.text_style().font();
         let plot = self.plot();
         let (top, height) = (bounds.top(), bounds.size.height);
-        let left = bounds.left() + px(if track.local { INDENT } else { 0.0 });
-        if track.local {
+        let left = bounds.left() + px(if track.local() { INDENT } else { 0.0 });
+        if track.local() {
             window
                 .paint_quad(fill(area(bounds.left(), top, px(INDENT), height), theme.local_tracks));
         }
@@ -833,7 +880,7 @@ impl Timeline {
         window.paint_quad(fill(area(plot.left() - px(1.0), top, px(1.0), height), theme.border));
         window.paint_quad(fill(area(plot.right(), top, px(1.0), height), theme.border));
         let edge = if selected { (px(3.0), theme.chosen) } else { (px(1.0), theme.border) };
-        if selected || track.local {
+        if selected || track.local() {
             window.paint_quad(fill(area(left, top, edge.0, height), edge.1));
         }
 
@@ -863,6 +910,24 @@ impl Timeline {
         window.with_content_mask(Some(ContentMask { bounds: label }), |window| {
             let lines = if track.details.is_some() { 2.0 } else { 1.0 };
             let mut at = point(left + px(10.0), top + (height - ROW * lines * 0.9) / 2.0);
+            if track.parent {
+                // Pointing down when the tracks under it are shown.
+                let (x, y) = (left + px(5.0), at.y + ROW / 2.0 - px(1.0));
+                let corners = match track.collapsed {
+                    false => [
+                        point(x, y - px(3.0)),
+                        point(x + px(8.0), y - px(3.0)),
+                        point(x + px(4.0), y + px(3.0)),
+                    ],
+                    true => [
+                        point(x + px(1.5), y - px(4.0)),
+                        point(x + px(7.5), y),
+                        point(x + px(1.5), y + px(4.0)),
+                    ],
+                };
+                polygon(&corners, theme.dim_text, window);
+                at.x = left + px(TWISTY);
+            }
             Label::new(track.title.clone(), theme.text).paint(at, &font, window, cx);
             if let Some(details) = &track.details {
                 at.y += px(14.0);
