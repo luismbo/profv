@@ -119,6 +119,14 @@ eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
   screenshots may push it down. The CLI's `info` lists them; the TUI and
   exports leave them out.
 - Left out: network chart, JS tracer, uploading.
+- Network: Firefox's requests, each two markers with an id, a start and an
+  end (stop, cancel or redirect), are one marker of the `Network` kind, as
+  in the Firefox Profiler, with what its end says of it: status, type,
+  size, protocol, and whether it was cached. A thread that made some has a
+  Network track after its own, with the requests in rows that they don't
+  overlap in, drawn in 7 rows of 5 pixels as there; the mouse on one darkens
+  it and shows its marker's tooltip. Not yet: the network chart, and the
+  lines of page loads across it.
 - Screenshots: Firefox's (`CompositorScreenshot` markers, whose data URLs
   hold JPEGs) are `Profile::screenshots`, not markers. The first track of
   the process that drew them has a band for each window above its graph,
@@ -294,7 +302,7 @@ pinned, and code that uses it stays in the `gui` crate.
    `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
    `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
    Not yet: Firefox's own format,
-   naming code with a symbol server, network and IPC tracks, threads grouped by process, allocations,
+   naming code with a symbol server, IPC tracks, threads grouped by process, allocations,
    and transforms by category, own samples or markers.
 
 ## Risks

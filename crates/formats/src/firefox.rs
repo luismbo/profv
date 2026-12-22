@@ -526,6 +526,8 @@ fn read_markers(
 ) -> Vec<Marker> {
     let mut result: Vec<Marker> = Vec::new();
     let mut open: HashMap<String, Vec<usize>> = HashMap::new();
+    // Requests that started, by their ids.
+    let mut requests: HashMap<i64, usize> = HashMap::new();
     let relative = |time: f64| (time - base).max(0.0);
     for i in 0..markers.name.as_ref().map_or(0, Vec::len) {
         let data = at(&markers.data, i).unwrap_or(Value::Null);
@@ -559,6 +561,26 @@ fn read_markers(
             continue;
         }
         let Some(start) = start else { continue };
+        if data["type"] == "Network" {
+            // As the Firefox Profiler does, one from its start to its end,
+            // with what its end says: it may have begun before profiling.
+            let id = data["id"].as_i64().unwrap_or(-1);
+            let end = end.unwrap_or(start).max(start);
+            if data["status"] == "STATUS_START" {
+                requests.insert(id, result.len());
+                let (thread, details) = (Some(thread), None);
+                let kind = MarkerKind::Network;
+                result.push(Marker { kind, thread, name, start, end: None, details });
+            } else if let Some(begun) = requests.remove(&id) {
+                result[begun].end = Some(end.max(result[begun].start));
+                result[begun].details = network_details(&data);
+            } else {
+                let (thread, details) = (Some(thread), network_details(&data));
+                let kind = MarkerKind::Network;
+                result.push(Marker { kind, thread, name, start, end: Some(end), details });
+            }
+            continue;
+        }
         // eprof's stopped every thread, and are in all of them.
         let gc = by_eprof && data["type"] == "GC";
         let details = if gc {
@@ -584,6 +606,27 @@ fn read_markers(
         });
     }
     result
+}
+
+/// What the end of a request over the network says of it: its status, type,
+/// size and protocol, and whether it was cached.
+fn network_details(data: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    match (data["responseStatus"].as_i64(), data["status"].as_str()) {
+        (Some(status), _) => parts.push(status.to_string()),
+        (None, Some(status)) if status != "STATUS_STOP" => {
+            parts.push(status.trim_start_matches("STATUS_").to_lowercase())
+        }
+        _ => {}
+    }
+    parts.extend(data["requestMethod"].as_str().filter(|m| *m != "GET").map(str::to_owned));
+    parts.extend(data["contentType"].as_str().filter(|t| !t.is_empty()).map(str::to_owned));
+    parts.extend(data["count"].as_f64().map(bytes_text));
+    parts.extend(data["httpVersion"].as_str().map(str::to_owned));
+    if let Some("Hit" | "MemoryHit" | "DiskStorage" | "Push") = data["cache"].as_str() {
+        parts.push("cached".into());
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// The pictures of windows in `markers`, which are data URLs.
@@ -1220,6 +1263,40 @@ mod tests {
         };
         // By the weights of their order, those without first.
         assert_eq!(profile.counters, [memory, cpu]);
+    }
+
+    #[test]
+    fn network_requests() {
+        let text =
+            NEW.replace(r#""x.org"],"#, r#""x.org", "Load 1", "Load 2", "Load 3"],"#).replace(
+                r#""markers": {"length": 0, "name": []}"#,
+                r#""markers": {"length": 4, "name": [10, 11, 10, 12],
+                  "startTime": [501, 501.5, 501.2, 502], "endTime": [501.2, 502, 502.5, 502],
+                  "phase": [1, 1, 1, 1], "category": [0, 0, 0, 0],
+                  "data": [
+                    {"type": "Network", "id": 1, "status": "STATUS_START"},
+                    {"type": "Network", "id": 2, "status": "STATUS_CANCEL"},
+                    {"type": "Network", "id": 1, "status": "STATUS_STOP",
+                     "responseStatus": 200, "contentType": "text/html", "count": 2500,
+                     "httpVersion": "h2", "cache": "Hit"},
+                    {"type": "Network", "id": 3, "status": "STATUS_START"}]}"#,
+            );
+        let profile = read_ok(&text);
+        let requests: Vec<_> = profile
+            .markers
+            .iter()
+            .filter(|m| m.thread == Some(1))
+            .map(|m| (m.kind, &*m.name, m.start, m.end, m.details.as_deref()))
+            .collect();
+        let network = MarkerKind::Network;
+        assert_eq!(
+            requests,
+            [
+                (network, "Load 1", 1.0, Some(2.5), Some("200, text/html, 2.5 kB, h2, cached")),
+                (network, "Load 2", 1.5, Some(2.0), Some("cancel")),
+                (network, "Load 3", 2.0, None, None),
+            ]
+        );
     }
 
     #[test]

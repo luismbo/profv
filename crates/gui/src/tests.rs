@@ -4,7 +4,7 @@
 //! profile that PROFILE names.
 
 use crate::menu::MenuKind;
-use crate::timeline::Spot;
+use crate::timeline::{RULER, Spot};
 use crate::viewer::{Tab, Viewer};
 use gpui::{
     AnyWindowHandle, Entity, HeadlessAppContext, InputEvent, Keystroke, Modifiers, MouseButton,
@@ -859,6 +859,54 @@ fn counters() {
 }
 
 #[test]
+fn network_requests() {
+    let mut p = profile();
+    for (start, end) in [(10.0, 30.0), (20.0, 50.0), (60.0, 60.1)] {
+        p.markers.push(Marker {
+            kind: MarkerKind::Network,
+            thread: Some(0),
+            name: format!("Load {start}"),
+            start,
+            end: Some(end),
+            details: Some("200, text/html".into()),
+        });
+    }
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    let titles = s.read(|v| {
+        let tracks = &v.timeline.tracks;
+        tracks.iter().map(|t| t.long_title(tracks)).collect::<Vec<_>>()
+    });
+    assert_eq!(titles, ["main", "Network — main", "worker", "other"]);
+    // In the rows of the track, the first and the third, which don't overlap,
+    // then the second.
+    let (full, top) = s.read(|v| {
+        let above = v.timeline.tracks[0].height();
+        (v.state.profile.range.clone(), v.timeline.bounds.top() + px(RULER + above + 2.0))
+    });
+    let at = |s: &Screen, time: f32, row: f32| {
+        let x = s.in_track(1, time / 100.0).x;
+        let at = point(x, top + px(5.0 * row + 2.5));
+        s.read(|v| v.timeline.request_at(&full, at))
+            .map(|i| s.read(|v| v.state.profile.markers[i].name.clone()))
+    };
+    assert_eq!(at(&s, 15.0, 0.0).as_deref(), Some("Load 10"));
+    assert_eq!(at(&s, 40.0, 1.0).as_deref(), Some("Load 20"));
+    assert_eq!(at(&s, 40.0, 0.0), None);
+    // One too short to see is found nearby.
+    assert_eq!(at(&s, 60.4, 0.0).as_deref(), Some("Load 60"));
+    assert_eq!(at(&s, 61.5, 0.0), None);
+    assert_eq!(at(&s, 15.0, 2.0), None);
+    // With a tooltip, but not of a sample.
+    s.go(point(s.in_track(1, 0.15).x, top + px(2.5)), false);
+    assert_eq!(s.read(|v| v.hovered_sample()), None);
+    let viewer = s.viewer.clone();
+    s.update(|window, cx| {
+        let theme = crate::theme::Theme::light();
+        viewer.update(cx, |v, _| assert!(v.render_tooltip(&theme, window).is_some()));
+    });
+}
+
+#[test]
 fn markers_above_the_stack_chart() {
     let mut s = screen();
     s.keys("4");
@@ -993,6 +1041,27 @@ fn pictures() {
         }
         s.go(point(x, top), false);
         s.picture(&directory.join("screenshot.png"));
+    }
+    let network = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.title() == "Network"));
+    if let Some(track) = network {
+        // A request over the network, which is longer than the others.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        let viewer = s.viewer.clone();
+        s.update(|_, cx| viewer.update(cx, |v, _| v.timeline.reveal = Some(track)));
+        s.update(|_, _| ());
+        let full = s.read(|v| v.state.profile.range.clone());
+        let start = s.in_track(track, 0.0);
+        let found = (0..1000).flat_map(|x| (0..8).map(move |row| (x, row))).find_map(|(x, row)| {
+            let at = point(
+                start.x + px(x as f32),
+                start.y - px(start.y.as_f32() % 1.0) + px(row as f32 * 5.0 - 15.0),
+            );
+            s.read(|v| v.timeline.request_at(&full, at)).map(|_| at)
+        });
+        if let Some(at) = found {
+            s.go(at, false);
+            s.picture(&directory.join("network.png"));
+        }
     }
     let memory = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.counter.is_some()));
     if let Some(track) = memory {

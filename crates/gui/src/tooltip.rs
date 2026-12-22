@@ -65,6 +65,15 @@ impl Viewer {
         if let Some(tooltip) = self.counter_tooltip(theme, window) {
             return Some(tooltip);
         }
+        let full = &self.state.profile.range;
+        let request = self.timeline.mouse.and_then(|mouse| self.timeline.request_at(full, mouse));
+        if let (Some(request), Some(mouse)) =
+            (request.filter(|_| self.drag.is_none()), self.timeline.mouse)
+        {
+            let (amount, name, details) = self.marker_details(request);
+            let header = header(amount, None, name, theme);
+            return Some(frame(mouse, header, None, details, theme, window));
+        }
         if let Some((mouse, amount, name, details)) = self.marker_tooltip() {
             let header = header(amount, None, name, theme);
             return Some(frame(mouse, header, None, details, theme, window));
@@ -124,7 +133,7 @@ impl Viewer {
         if !self.timeline.in_graph(track, mouse.y) {
             return None;
         }
-        if self.timeline.tracks[track].counter.is_some() {
+        if !self.timeline.tracks[track].of_samples() {
             return None;
         }
         let thread = self.timeline.tracks[track].thread;

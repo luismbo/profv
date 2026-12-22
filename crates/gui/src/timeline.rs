@@ -29,6 +29,12 @@ const MARKERS: f32 = 26.0;
 const SHOTS: f32 = 50.0;
 /// That of the track of a counter.
 const COUNTER: f32 = 32.0;
+/// The rows of requests over the network, as in the Firefox Profiler: those
+/// after the last are drawn again from the first.
+const REQUEST_ROWS: usize = 7;
+const REQUEST: f32 = 5.0;
+/// The least width of a request that the mouse finds.
+const REQUEST_REACH: f32 = 5.0;
 const GRAPH: f32 = 25.0;
 const SAMPLES: f32 = 5.0;
 /// How near one has to be to an end of the selection to take it.
@@ -42,6 +48,9 @@ pub struct Track {
     pub thread: usize,
     /// That which it shows instead of a thread, from the profile's.
     pub counter: Option<usize>,
+    /// Or else the thread's requests over the network, in rows that they
+    /// don't overlap in, each with its start, end and marker.
+    requests: Option<Vec<Vec<(f64, f64, usize)>>>,
     /// Whether it belongs to the process of a track above.
     local: bool,
     title: String,
@@ -58,6 +67,7 @@ impl Track {
         match () {
             _ if self.hidden => 0.0,
             _ if self.counter.is_some() => COUNTER,
+            _ if self.requests.is_some() => REQUEST * REQUEST_ROWS as f32 + 4.0,
             _ if self.markers.is_empty() => TRACK + self.shots_height(),
             _ => TRACK + MARKERS + self.shots_height(),
         }
@@ -73,11 +83,16 @@ impl Track {
 
     /// The title, with the thread of a counter.
     pub fn long_title(&self, tracks: &[Track]) -> String {
-        let thread = tracks.iter().find(|t| t.thread == self.thread && t.counter.is_none());
-        match (self.counter, thread) {
-            (Some(_), Some(thread)) => format!("{} — {}", self.title, thread.title),
+        let thread = tracks.iter().find(|t| t.thread == self.thread && t.of_samples());
+        match (self.counter.is_some() || self.requests.is_some(), thread) {
+            (true, Some(thread)) => format!("{} — {}", self.title, thread.title),
             _ => self.title.clone(),
         }
+    }
+
+    /// Whether it shows the samples of its thread.
+    pub fn of_samples(&self) -> bool {
+        self.counter.is_none() && self.requests.is_none()
     }
 }
 
@@ -87,6 +102,24 @@ fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     // GPUI's are in BGRA.
     image.pixels_mut().for_each(|pixel| pixel.0.swap(0, 2));
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+}
+
+/// The requests over the network of `thread`, in rows, if it made some.
+fn requests(profile: &Profile, thread: usize) -> Option<Vec<Vec<(f64, f64, usize)>>> {
+    let mut rows: Vec<Vec<(f64, f64, usize)>> = Vec::new();
+    let markers = profile.markers.iter().enumerate();
+    let mut requests: Vec<_> = markers
+        .filter(|(_, m)| m.kind == MarkerKind::Network && m.thread == Some(thread))
+        .map(|(i, m)| (m.start, m.end.unwrap_or(profile.range.end), i))
+        .collect();
+    requests.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for request in requests {
+        match rows.iter_mut().find(|row| row.last().is_none_or(|last| last.1 <= request.0)) {
+            Some(row) => row.push(request),
+            None => rows.push(vec![request]),
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 /// The threads of `profile`, each process together, starting with its main one.
@@ -120,10 +153,24 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 title: thread.name.clone(),
                 details: details.map(|pid| format!("PID: {pid}")),
                 counter: None,
+                requests: None,
                 markers: Vec::new(),
                 shots: Vec::new(),
                 hidden: false,
             });
+            if let Some(rows) = requests(profile, i) {
+                tracks.push(Track {
+                    thread: i,
+                    counter: None,
+                    requests: Some(rows),
+                    local: true,
+                    title: "Network".into(),
+                    details: None,
+                    markers: Vec::new(),
+                    shots: Vec::new(),
+                    hidden: false,
+                });
+            }
         }
         // Those of the process, after its threads.
         for (i, counter) in profile.counters.iter().enumerate() {
@@ -131,6 +178,7 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 tracks.push(Track {
                     thread: counter.thread,
                     counter: Some(i),
+                    requests: None,
                     local: true,
                     title: counter.name.clone(),
                     details: None,
@@ -145,7 +193,7 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
     let mut windows: Vec<(usize, &str)> = Vec::new();
     for (i, shot) in profile.screenshots.iter().enumerate() {
         let pid = &profile.threads[shot.thread].pid;
-        let of_process = |t: &Track| t.counter.is_none() && &profile.threads[t.thread].pid == pid;
+        let of_process = |t: &Track| t.of_samples() && &profile.threads[t.thread].pid == pid;
         let Some(track) = tracks.iter().position(of_process) else {
             continue;
         };
@@ -164,7 +212,7 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
         // Those of the whole program go at the top.
         let track = match marker.thread {
             Some(thread) => {
-                tracks.iter_mut().find(|track| track.thread == thread && track.counter.is_none())
+                tracks.iter_mut().find(|track| track.thread == thread && track.of_samples())
             }
             None => tracks.first_mut(),
         };
@@ -371,6 +419,8 @@ pub struct Timeline {
     counters: Vec<Counter>,
     /// The time before the first sample of a counter.
     interval: f64,
+    /// That of the profile.
+    full: Range<f64>,
     /// Those decoded, once drawn, or `None` if they can't be.
     images: RefCell<HashMap<usize, Option<Arc<RenderImage>>>>,
 }
@@ -381,7 +431,8 @@ impl Timeline {
         let shots = profile.screenshots.iter().map(|s| (s.time, s.image.clone())).collect();
         let graphs = tracks.iter().map(|_| None).collect();
         let (counters, interval) = (profile.counters.clone(), profile.interval.unwrap_or(1.0));
-        Timeline { graphs, tracks, shots, counters, interval, ..Timeline::default() }
+        let full = profile.range.clone();
+        Timeline { graphs, tracks, shots, counters, interval, full, ..Timeline::default() }
     }
 
     /// The counter whose track the mouse is on, at `at`, and its sample there.
@@ -655,6 +706,9 @@ impl Timeline {
                 version: state.version(),
                 highlight: highlight.map(|h| h.id),
             };
+            if track.requests.is_some() {
+                continue;
+            }
             if self.graphs[i].as_ref().is_none_or(|graph| graph.key != key) {
                 let below = highlight.map(|h| &*h.nodes);
                 let graph = match track.counter {
@@ -683,7 +737,7 @@ impl Timeline {
                 let height = px(track.height());
                 if !track.hidden && top + height > tracks.top() && top < tracks.bottom() {
                     let bounds = area(tracks.left(), top, tracks.size.width, height);
-                    let selected = track.counter.is_none() && threads.contains(&track.thread);
+                    let selected = track.of_samples() && threads.contains(&track.thread);
                     let graph = graph.as_deref();
                     self.paint_track(track, graph, selected, bounds, &range, theme, window, cx);
                 }
@@ -798,6 +852,10 @@ impl Timeline {
             }
         });
 
+        if let Some(rows) = &track.requests {
+            self.paint_requests(rows, bounds, range, theme, window);
+            return;
+        }
         let Some(graph) = graph else { return };
         let pixel = plot.size.width / graph.key.bins as f32;
         let x = |bin: f32| plot.left() + pixel * bin;
@@ -850,6 +908,65 @@ impl Timeline {
             let width = pixel * run.len() as f32;
             let strip = area(x(run.start as f32), base + px(1.0), width, px(SAMPLES));
             window.paint_quad(fill(strip, color));
+        }
+    }
+
+    /// The request over the network that the mouse is on, at `at`, as the
+    /// marker it is: of those under it, the one that started last.
+    pub fn request_at(&self, full: &Range<f64>, at: Point<Pixels>) -> Option<usize> {
+        let Spot::Graph(index) = self.spot(full, at) else { return None };
+        let rows = self.tracks[index].requests.as_ref()?;
+        let above: f32 = self.tracks[..index].iter().map(Track::height).sum();
+        let top = self.tracks_area().top() - px(self.scrolled) + px(above + 2.0);
+        let row = ((at.y - top).as_f32() / REQUEST).floor();
+        if row < 0.0 || row as usize >= REQUEST_ROWS {
+            return None;
+        }
+        let range = self.range(full);
+        let time = self.time_at(full, at.x);
+        let reach = REQUEST_REACH as f64 / self.plot().size.width.as_f32() as f64
+            * (range.end - range.start);
+        let rows = rows.iter().skip(row as usize).step_by(REQUEST_ROWS);
+        let found = rows.filter_map(|row| {
+            let i = row.partition_point(|r| r.0 <= time).checked_sub(1)?;
+            let (start, end, marker) = row[i];
+            (end.max(start + reach) >= time).then_some((start, marker))
+        });
+        found.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, marker)| marker)
+    }
+
+    /// The requests of a track, in `bounds`, with the one the mouse is on
+    /// darker.
+    fn paint_requests(
+        &self,
+        rows: &[Vec<(f64, f64, usize)>],
+        bounds: Bounds<Pixels>,
+        range: &Range<f64>,
+        theme: &Theme,
+        window: &mut Window,
+    ) {
+        let full = self.full.clone();
+        let hovered = self.mouse.and_then(|mouse| self.request_at(&full, mouse));
+        let plot = self.plot();
+        let mut later = None;
+        for (i, row) in rows.iter().enumerate() {
+            let y = bounds.top() + px(2.0 + REQUEST * (i % REQUEST_ROWS) as f32 + 0.6);
+            let shown = row.iter().filter(|r| r.1 >= range.start && r.0 <= range.end);
+            for &(start, end, marker) in shown {
+                let (left, right) = (self.x(range, start), self.x(range, end));
+                let bar = area(left, y, (right - left).max(px(REQUEST * 0.75)), px(REQUEST * 0.75));
+                let bar = bar.intersect(&plot);
+                if Some(marker) == hovered {
+                    later = Some(bar);
+                    continue;
+                }
+                let round = Corners::all(px(REQUEST * 0.375));
+                window.paint_quad(fill(bar, theme.request).corner_radii(round));
+            }
+        }
+        if let Some(bar) = later {
+            let round = Corners::all(px(REQUEST * 0.375));
+            window.paint_quad(fill(bar, theme.hovered_request).corner_radii(round));
         }
     }
 

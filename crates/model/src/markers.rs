@@ -98,7 +98,8 @@ pub fn kind_order(kind: MarkerKind) -> usize {
     match kind {
         MarkerKind::Gc => 0,
         MarkerKind::Trace => 1,
-        MarkerKind::User => 2,
+        MarkerKind::Network => 2,
+        MarkerKind::User => 3,
     }
 }
 

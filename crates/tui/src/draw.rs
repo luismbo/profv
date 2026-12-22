@@ -935,6 +935,7 @@ fn marker_color(kind: model::MarkerKind) -> u8 {
     match kind {
         model::MarkerKind::Gc => 176,
         model::MarkerKind::Trace => 111,
+        model::MarkerKind::Network => 75,
         model::MarkerKind::User => 114,
     }
 }

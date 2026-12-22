@@ -245,6 +245,8 @@ pub enum MarkerKind {
     Trace,
     /// A garbage collection that stopped every thread.
     Gc,
+    /// A request over the network, as of a page, from its start to its end.
+    Network,
 }
 
 #[derive(Debug, Clone, PartialEq)]

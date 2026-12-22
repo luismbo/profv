@@ -202,8 +202,7 @@ impl Viewer {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
         let mut timeline = Timeline::new(&state.profile);
         let threads = first_thread(&timeline, &state.profile);
-        let first =
-            timeline.tracks.iter().position(|t| t.counter.is_none() && threads == [t.thread]);
+        let first = timeline.tracks.iter().position(|t| t.of_samples() && threads == [t.thread]);
         timeline.reveal = first;
         state.select(Selection { threads, range: None });
         let tree = TreeView::new(&state, false);
@@ -682,7 +681,7 @@ impl Viewer {
         self.refresh();
         let tracks = &self.timeline.tracks;
         let shown = |&thread: &usize| {
-            tracks.iter().any(|t| t.thread == thread && t.counter.is_none() && !t.hidden)
+            tracks.iter().any(|t| t.thread == thread && t.of_samples() && !t.hidden)
         };
         let mut threads: Vec<usize> =
             self.state.selection().threads.iter().copied().filter(shown).collect();
@@ -717,7 +716,7 @@ impl Viewer {
     fn click_graph(&mut self, track: usize, time: f64, several: bool) {
         self.click_track(track, several);
         self.refresh();
-        if self.timeline.tracks[track].counter.is_some() {
+        if !self.timeline.tracks[track].of_samples() {
             return;
         }
         let thread = &self.state.profile.threads[self.timeline.tracks[track].thread];

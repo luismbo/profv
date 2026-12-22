@@ -49,6 +49,9 @@ pub struct Theme {
     pub sample: Hsla,
     pub selected_sample: Hsla,
     pub marker: Hsla,
+    /// Requests over the network, and the one that the mouse is on.
+    pub request: Hsla,
+    pub hovered_request: Hsla,
     /// Behind the names of kinds of markers.
     pub kind_row: Hsla,
     pub input: Hsla,
@@ -104,6 +107,8 @@ impl Theme {
             sample: c(0x45a1ff),
             selected_sample: c(0x003eaa),
             marker: c(0xb1b1b3),
+            request: a(0x007fff4d),
+            hovered_request: c(0x0069aa),
             kind_row: c(0xf0f0f4),
             input: c(0xffffff),
             menu: c(0xffffff),
@@ -151,6 +156,8 @@ impl Theme {
             sample: c(0x0a84ff),
             selected_sample: c(0x0050c5),
             marker: c(0xb1b1b3),
+            request: a(0x0a84ff66),
+            hovered_request: c(0x45a1ff),
             kind_row: c(0x38383d),
             input: c(0x18181a),
             menu: c(0x2a2a2e),
