@@ -73,6 +73,7 @@ fn markers(list: &Value, thread: Option<usize>, origin: f64) -> Result<Vec<Marke
             start: start - origin,
             end: end.number().map(|end| end - origin),
             details: details(kind, marker.get(4..).unwrap_or_default()),
+            phases: Vec::new(),
         });
     }
     Ok(markers)

@@ -201,15 +201,36 @@ impl Graphs {
 
 /// Shorten `text` to `width`, if some of it fits.
 pub fn fitted(text: &str, width: f32, font: &gpui::Font, window: &Window) -> Option<SharedString> {
+    fitted_from(text, width, font, window, gpui::TruncateFrom::End)
+}
+
+/// `text` as it fits in `width`, cut at `from`, or `None` if little would be
+/// left.
+pub fn fitted_from(
+    text: &str,
+    width: f32,
+    font: &gpui::Font,
+    window: &Window,
+    from: gpui::TruncateFrom,
+) -> Option<SharedString> {
     if width < LEAST_TEXT {
         return None;
     }
     let mut wrapper = window.text_system().line_wrapper(font.clone(), TEXT);
     // No letter is so thin that more of them fit.
-    let most = text.char_indices().nth(width as usize).map_or(text.len(), |(i, _)| i);
-    let text = SharedString::from(text[..most].to_owned());
-    let end = gpui::TruncateFrom::End;
-    let (text, _) = wrapper.truncate_line(text, px(width), "…", &[], end);
+    let count = text.chars().count();
+    let text = match from {
+        gpui::TruncateFrom::End => {
+            let most = text.char_indices().nth(width as usize).map_or(text.len(), |(i, _)| i);
+            &text[..most]
+        }
+        gpui::TruncateFrom::Start => {
+            let skip = count.saturating_sub(width as usize);
+            &text[text.char_indices().nth(skip).map_or(text.len(), |(i, _)| i)..]
+        }
+        gpui::TruncateFrom::Middle => text,
+    };
+    let (text, _) = wrapper.truncate_line(text.to_owned().into(), px(width), "…", &[], from);
     (text.as_ref() != "…").then_some(text)
 }
 
@@ -743,10 +764,12 @@ impl Viewer {
         let dy = by.y.as_f32();
         if self.tab == Tab::MarkerChart {
             self.pan_markers(by);
+        } else if self.tab == Tab::NetworkChart {
+            self.pan_requests(by);
         } else {
             self.graphs.scroll(self.tab, if upwards { dy } else { -dy });
         }
-        if matches!(self.tab, Tab::StackChart | Tab::MarkerChart)
+        if matches!(self.tab, Tab::StackChart | Tab::MarkerChart | Tab::NetworkChart)
             && let Some(selection) = &self.timeline.selection
         {
             let width = self.graphs.plot().size.width.as_f32() as f64;

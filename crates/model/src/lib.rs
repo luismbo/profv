@@ -260,6 +260,62 @@ pub struct Marker {
     /// `None` if it had not ended when profiling did.
     pub end: Option<f64>,
     pub details: Option<String>,
+    /// Of a request over the network, its parts, in order, if they are known.
+    pub phases: Vec<Phase>,
+}
+
+/// A part of a request over the network, as Firefox records them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Phase {
+    pub kind: PhaseKind,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseKind {
+    Queued,
+    Dns,
+    AfterDns,
+    Tcp,
+    AfterTcp,
+    Tls,
+    BeforeRequest,
+    Waiting,
+    Response,
+    AfterResponse,
+}
+
+impl PhaseKind {
+    /// In the order they happen.
+    pub const ALL: [PhaseKind; 10] = [
+        PhaseKind::Queued,
+        PhaseKind::Dns,
+        PhaseKind::AfterDns,
+        PhaseKind::Tcp,
+        PhaseKind::AfterTcp,
+        PhaseKind::Tls,
+        PhaseKind::BeforeRequest,
+        PhaseKind::Waiting,
+        PhaseKind::Response,
+        PhaseKind::AfterResponse,
+    ];
+
+    /// As the Firefox Profiler names them.
+    pub fn name(self) -> &'static str {
+        match self {
+            PhaseKind::Queued => "Waiting for socket thread",
+            PhaseKind::Dns => "DNS request",
+            PhaseKind::AfterDns => "After DNS request",
+            PhaseKind::Tcp => "TCP connection",
+            PhaseKind::AfterTcp => "After TCP connection",
+            PhaseKind::Tls => "Establishing TLS session",
+            PhaseKind::BeforeRequest => "Waiting for HTTP request",
+            PhaseKind::Waiting => "HTTP request and waiting for response",
+            PhaseKind::Response => "HTTP response",
+            PhaseKind::AfterResponse => "Waiting to transmit the response",
+        }
+    }
 }
 
 /// A picture of a window when the program drew it, as Firefox takes.

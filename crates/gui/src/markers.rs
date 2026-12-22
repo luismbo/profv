@@ -780,6 +780,15 @@ impl Viewer {
         let (mouse, marker) = match self.tab {
             Tab::MarkerChart => (self.marker_views.mouse?, self.hovered_marker()?),
             Tab::StackChart => (self.graphs.mouse?, self.hovered_stack_marker()?),
+            Tab::NetworkChart => {
+                let mouse = self.network.mouse?;
+                let Some(marker) = self.hovered_request() else {
+                    let (amount, name, details) =
+                        self.page_event_details(self.hovered_page_event()?);
+                    return Some((mouse, amount, name, details));
+                };
+                (mouse, marker)
+            }
             _ => return None,
         };
         let (amount, name, details) = self.marker_details(marker);
@@ -802,6 +811,11 @@ impl Viewer {
         details.push(("Start".into(), brief_length(m.start - profile.range.start)));
         details.push(("Thread".into(), thread));
         details.push(("Kind".into(), kind_name(m.kind).into()));
+        details.extend(
+            m.phases
+                .iter()
+                .map(|phase| (phase.kind.name().to_owned(), brief_length(phase.end - phase.start))),
+        );
         (amount, m.name.clone(), details)
     }
 }

@@ -8,6 +8,7 @@ use gpui::{
     size,
 };
 use model::layout::activity_layers;
+use model::markers::{PageEvent, page_events};
 use model::state::State;
 use model::text::{brief_length, brief_time, round_times};
 use model::{CategoryId, Color};
@@ -48,9 +49,8 @@ pub struct Track {
     pub thread: usize,
     /// That which it shows instead of a thread, from the profile's.
     pub counter: Option<usize>,
-    /// Or else the thread's requests over the network, in rows that they
-    /// don't overlap in, each with its start, end and marker.
-    requests: Option<Vec<Vec<(f64, f64, usize)>>>,
+    /// Or else the thread's requests over the network.
+    requests: Option<Requests>,
     /// Whether it belongs to the process of a track above.
     local: bool,
     title: String,
@@ -104,8 +104,17 @@ fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
-/// The requests over the network of `thread`, in rows, if it made some.
-fn requests(profile: &Profile, thread: usize) -> Option<Vec<Vec<(f64, f64, usize)>>> {
+/// The requests over the network of a thread.
+struct Requests {
+    /// In rows that they don't overlap in, each with its start, end and
+    /// marker.
+    rows: Vec<Vec<(f64, f64, usize)>>,
+    /// When its pages loaded, drawn as lines across.
+    events: Vec<(f64, PageEvent)>,
+}
+
+/// The requests over the network of `thread`, if it made some.
+fn requests(profile: &Profile, thread: usize) -> Option<Requests> {
     let mut rows: Vec<Vec<(f64, f64, usize)>> = Vec::new();
     let markers = profile.markers.iter().enumerate();
     let mut requests: Vec<_> = markers
@@ -119,7 +128,8 @@ fn requests(profile: &Profile, thread: usize) -> Option<Vec<Vec<(f64, f64, usize
             None => rows.push(vec![request]),
         }
     }
-    (!rows.is_empty()).then_some(rows)
+    let events = page_events(profile, &[thread]);
+    (!rows.is_empty()).then_some(Requests { rows, events })
 }
 
 /// The threads of `profile`, each process together, starting with its main one.
@@ -852,8 +862,8 @@ impl Timeline {
             }
         });
 
-        if let Some(rows) = &track.requests {
-            self.paint_requests(rows, bounds, range, theme, window);
+        if let Some(requests) = &track.requests {
+            self.paint_requests(requests, bounds, range, theme, window);
             return;
         }
         let Some(graph) = graph else { return };
@@ -915,7 +925,7 @@ impl Timeline {
     /// marker it is: of those under it, the one that started last.
     pub fn request_at(&self, full: &Range<f64>, at: Point<Pixels>) -> Option<usize> {
         let Spot::Graph(index) = self.spot(full, at) else { return None };
-        let rows = self.tracks[index].requests.as_ref()?;
+        let rows = &self.tracks[index].requests.as_ref()?.rows;
         let above: f32 = self.tracks[..index].iter().map(Track::height).sum();
         let top = self.tracks_area().top() - px(self.scrolled) + px(above + 2.0);
         let row = ((at.y - top).as_f32() / REQUEST).floor();
@@ -936,10 +946,10 @@ impl Timeline {
     }
 
     /// The requests of a track, in `bounds`, with the one the mouse is on
-    /// darker.
+    /// darker, and the lines of its pages loading.
     fn paint_requests(
         &self,
-        rows: &[Vec<(f64, f64, usize)>],
+        requests: &Requests,
         bounds: Bounds<Pixels>,
         range: &Range<f64>,
         theme: &Theme,
@@ -949,7 +959,13 @@ impl Timeline {
         let hovered = self.mouse.and_then(|mouse| self.request_at(&full, mouse));
         let plot = self.plot();
         let mut later = None;
-        for (i, row) in rows.iter().enumerate() {
+        for &(time, event) in &requests.events {
+            if range.contains(&time) {
+                let line = area(self.x(range, time), bounds.top(), px(1.0), bounds.size.height);
+                window.paint_quad(fill(line, theme.page_event(event)));
+            }
+        }
+        for (i, row) in requests.rows.iter().enumerate() {
             let y = bounds.top() + px(2.0 + REQUEST * (i % REQUEST_ROWS) as f32 + 0.6);
             let shown = row.iter().filter(|r| r.1 >= range.start && r.0 <= range.end);
             for &(start, end, marker) in shown {

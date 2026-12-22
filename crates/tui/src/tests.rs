@@ -550,6 +550,7 @@ fn marked() -> App {
         start,
         end,
         details: details.map(str::to_owned),
+        phases: Vec::new(),
     };
     p.markers = vec![
         marker("load", Some(0), 1.0, Some(4.0), Some("x.txt")),

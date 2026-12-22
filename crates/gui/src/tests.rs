@@ -215,6 +215,7 @@ fn profile() -> Profile {
         start: 60.0,
         end: Some(80.0),
         details: None,
+        phases: Vec::new(),
     });
     p
 }
@@ -869,6 +870,7 @@ fn network_requests() {
             start,
             end: Some(end),
             details: Some("200, text/html".into()),
+            phases: Vec::new(),
         });
     }
     let mut s = Screen::new(p, 1000.0, 600.0, false);
@@ -904,6 +906,60 @@ fn network_requests() {
         let theme = crate::theme::Theme::light();
         viewer.update(cx, |v, _| assert!(v.render_tooltip(&theme, window).is_some()));
     });
+}
+
+#[test]
+fn network_chart() {
+    let mut s = screen();
+    s.keys("7");
+    assert_eq!(s.read(|v| v.tab), Tab::CallTree);
+    let mut p = profile();
+    let request = |name: &str, start, end, phases| Marker {
+        kind: MarkerKind::Network,
+        thread: Some(0),
+        name: name.into(),
+        start,
+        end: Some(end),
+        details: None,
+        phases,
+    };
+    let phase = |kind, start, end| model::Phase { kind, start, end };
+    let phases = vec![
+        phase(model::PhaseKind::Dns, 20.0, 25.0),
+        phase(model::PhaseKind::Response, 25.0, 50.0),
+    ];
+    p.markers.push(request("Load 2: http://b.org/", 20.0, 50.0, phases));
+    p.markers.push(request("Load 1: http://a.org/", 10.0, 30.0, Vec::new()));
+    p.markers.push(Marker { kind: MarkerKind::User, ..request("Load", 70.0, 71.0, Vec::new()) });
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    s.keys("7");
+    assert_eq!(s.read(|v| v.tab), Tab::NetworkChart);
+    let names = s.read(|v| {
+        let markers = &v.state.profile.markers;
+        v.network.rows.iter().map(|&i| markers[i].name.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["Load 1: http://a.org/", "Load 2: http://b.org/"]);
+    // The mouse on the second row tells of its parts.
+    let (top, x) = s.read(|v| (v.network.bounds.top(), v.network_x()));
+    s.go(point(x(40.0), top + px(24.0)), false);
+    let details = s.read(|v| v.marker_tooltip()).map(|(_, _, name, details)| (name, details));
+    let (name, details) = details.unwrap();
+    assert_eq!(name, "Load 2: http://b.org/");
+    assert!(details.contains(&("DNS request".into(), "5.0ms".into())), "{details:?}");
+    // And below the rows, on the line of the page's loading.
+    s.go(point(x(70.0) + px(1.0), top + px(100.0)), false);
+    let name = s.read(|v| v.marker_tooltip()).map(|(_, _, name, _)| name);
+    assert_eq!(name.as_deref(), Some("Load"));
+    // Keys move from one to the next, and zoom into its time.
+    s.click(point(x(15.0), top + px(8.0)));
+    let selected = |s: &Screen| s.read(|v| v.markers.selected());
+    // The fixture's GC is the first marker.
+    assert_eq!(selected(&s), Some(2));
+    s.keys("n");
+    assert_eq!(selected(&s), Some(1));
+    s.keys("enter");
+    assert_eq!(s.read(|v| v.message.clone()), None);
+    assert_eq!(s.shown(), Some((20.0, 50.0)));
 }
 
 #[test]
@@ -1061,6 +1117,37 @@ fn pictures() {
         if let Some(at) = found {
             s.go(at, false);
             s.picture(&directory.join("network.png"));
+        }
+        // The network chart, in the time of the requests of the thread
+        // shown, with the one that took longest under the mouse.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        s.keys("7");
+        let viewer = s.viewer.clone();
+        let longest = s.update(|_, cx| {
+            viewer.update(cx, |v, _| {
+                let profile = &v.state.profile;
+                let requests = v.network.rows.iter().map(|&i| &profile.markers[i]);
+                let start = requests.clone().map(|m| m.start).fold(f64::MAX, f64::min);
+                let end = requests.clone().filter_map(|m| m.end).fold(f64::MIN, f64::max);
+                let length = |m: &&Marker| m.end.unwrap_or(m.start) - m.start;
+                let longest = requests.clone().max_by(|a, b| length(a).total_cmp(&length(b)));
+                let longest = longest.map(|m| (m.start + m.end.unwrap_or(m.start)) / 2.0);
+                let full = profile.range.clone();
+                let margin = (end - start) * 0.05;
+                v.timeline.select(&full, start - margin, end + margin);
+                v.stale = true;
+                let row = v.network.rows.iter().position(|&i| {
+                    let m = &profile.markers[i];
+                    Some((m.start + m.end.unwrap_or(m.start)) / 2.0) == longest
+                });
+                longest.zip(row)
+            })
+        });
+        s.update(|_, _| ());
+        if let Some((time, row)) = longest {
+            let (top, x) = s.read(|v| (v.network.bounds.top(), v.network_x()));
+            s.go(point(x(time), top + px(16.0 * row as f32 + 8.0)), false);
+            s.picture(&directory.join("network-chart.png"));
         }
     }
     let memory = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.counter.is_some()));

@@ -1,7 +1,8 @@
 //! Colors and sizes, those of the Firefox Profiler.
 
 use gpui::{App, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb, rgba};
-use model::Color;
+use model::markers::PageEvent;
+use model::{Color, PhaseKind};
 
 pub const FONT_SIZE: Pixels = px(11.0);
 /// The height of a row of text.
@@ -188,6 +189,28 @@ impl Theme {
 }
 
 impl Theme {
+    /// That of the line of a moment when a page loaded.
+    pub fn page_event(&self, event: PageEvent) -> Hsla {
+        match event {
+            PageEvent::FirstContentfulPaint => self.category(Color::Green, true),
+            PageEvent::DomContentLoaded => self.category(Color::Blue, true),
+            PageEvent::Load => self.category(Color::Red, true),
+        }
+    }
+
+    /// That of a part of a request over the network: waiting is grey, making
+    /// a connection is in colors, and the request and response are blue.
+    pub fn phase(&self, kind: PhaseKind) -> Hsla {
+        match kind {
+            PhaseKind::Dns => self.category(Color::Green, true),
+            PhaseKind::Tcp => self.category(Color::Orange, true),
+            PhaseKind::Tls => self.category(Color::Magenta, true),
+            PhaseKind::Waiting => self.category(Color::LightBlue, true),
+            PhaseKind::Response => self.category(Color::Blue, true),
+            _ => self.category(Color::Grey, false),
+        }
+    }
+
     /// The colors of a box and of its text.
     pub fn box_colors(&self, color: Color, highlighted: bool) -> (Hsla, Hsla) {
         // What isn't drawn in graphs, as waiting, is in boxes.

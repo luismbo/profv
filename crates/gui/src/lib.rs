@@ -5,6 +5,7 @@ mod graphs;
 mod input;
 mod markers;
 mod menu;
+mod network;
 mod paint;
 mod sidebar;
 mod source;

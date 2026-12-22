@@ -5,6 +5,7 @@ use crate::graphs::Graphs;
 use crate::input::{InputEvent, TextInput};
 use crate::markers::MarkerViews;
 use crate::menu::{self, Menu, MenuKind};
+use crate::network::{NetworkView, has_requests};
 use crate::paint::{SCROLL_BAR, scroll_thumb, scrolled_at};
 use crate::theme::{FONT_SIZE, ROW, Theme, font_name};
 use crate::timeline::{Highlight, RULER, Spot, Timeline};
@@ -35,16 +36,18 @@ pub enum Tab {
     StackChart,
     MarkerChart,
     MarkerTable,
+    NetworkChart,
 }
 
 impl Tab {
-    pub const ALL: [(Tab, Command, &str); 6] = [
+    pub const ALL: [(Tab, Command, &str); 7] = [
         (Tab::CallTree, Command::CallTree, "Call Tree"),
         (Tab::FunctionList, Command::FunctionList, "Function List"),
         (Tab::FlameGraph, Command::FlameGraph, "Flame Graph"),
         (Tab::StackChart, Command::StackChart, "Stack Chart"),
         (Tab::MarkerChart, Command::MarkerChart, "Marker Chart"),
         (Tab::MarkerTable, Command::MarkerTable, "Marker Table"),
+        (Tab::NetworkChart, Command::NetworkChart, "Network"),
     ];
 
     fn place(self) -> Place {
@@ -55,6 +58,7 @@ impl Tab {
             Tab::StackChart => Place::StackChart,
             Tab::MarkerChart => Place::MarkerChart,
             Tab::MarkerTable => Place::MarkerTable,
+            Tab::NetworkChart => Place::NetworkChart,
         }
     }
 
@@ -63,7 +67,7 @@ impl Tab {
     }
 
     fn of_markers(self) -> bool {
-        matches!(self, Tab::MarkerChart | Tab::MarkerTable)
+        matches!(self, Tab::MarkerChart | Tab::MarkerTable | Tab::NetworkChart)
     }
 }
 
@@ -128,6 +132,7 @@ pub struct Viewer {
     pub sandwich: Option<Sandwich>,
     pub markers: Markers,
     pub marker_views: MarkerViews,
+    pub network: NetworkView,
     pub marker_filter: Entity<TextInput>,
     pub marker_list: UniformListScrollHandle,
     /// Whether each tab shows its sidebar.
@@ -225,6 +230,7 @@ impl Viewer {
             sandwich: None,
             markers,
             marker_views: MarkerViews::default(),
+            network: NetworkView::default(),
             marker_filter,
             marker_list: UniformListScrollHandle::new(),
             sidebar_width: crate::sidebar::WIDTH,
@@ -296,6 +302,10 @@ impl Viewer {
     }
 
     fn show_tab(&mut self, tab: Tab) {
+        if tab == Tab::NetworkChart && !has_requests(&self.state.profile) {
+            self.message = Some("This profile has no requests over the network".into());
+            return;
+        }
         if tab.is_graph() && self.state.tree.is_comparison() {
             self.message = Some(COMPARISON.into());
             return;
@@ -319,7 +329,7 @@ impl Viewer {
                 let node = self.state.main_node(func)?;
                 Some((func, self.state.view.nodes.items(node), false))
             }
-            Tab::MarkerChart | Tab::MarkerTable => None,
+            Tab::MarkerChart | Tab::MarkerTable | Tab::NetworkChart => None,
             Tab::FlameGraph | Tab::StackChart => {
                 Some((*self.path.last()?, self.path.clone(), false))
             }
@@ -422,6 +432,7 @@ impl Viewer {
     pub fn show_selected(&mut self) {
         self.graphs.reveal = true;
         self.marker_views.reveal = true;
+        self.network.reveal = true;
         let function = self.functions.cursor.selected;
         self.function_list.scroll_to_item(function, ScrollStrategy::Nearest);
         self.marker_list.scroll_to_item(self.markers.cursor.selected, ScrollStrategy::Nearest);
@@ -454,6 +465,7 @@ impl Viewer {
     pub fn page(&self) -> isize {
         let height = match self.tab {
             Tab::MarkerChart => self.marker_views.bounds.size.height,
+            Tab::NetworkChart => self.network.bounds.size.height,
             _ => self.tree_bounds().size.height,
         };
         ((height / ROW) as isize - 1).max(1)
@@ -498,6 +510,10 @@ impl Viewer {
             _ if menu::is_transform(command) => return self.transform(command),
             _ if self.tab.is_graph() => {
                 self.run_in_graph(command);
+                return;
+            }
+            _ if self.tab == Tab::NetworkChart => {
+                self.run_in_network(command, cx);
                 return;
             }
             _ if self.tab.of_markers() => {
@@ -790,6 +806,11 @@ impl Viewer {
                 if !moved {
                     self.click_marker(e.position, e.click_count);
                 }
+            } else if self.tab == Tab::NetworkChart {
+                self.network.mouse = Some(e.position);
+                if !moved {
+                    self.click_request(e.position, e.click_count);
+                }
             } else if moved {
                 self.graphs.mouse = Some(e.position);
             } else {
@@ -1056,7 +1077,9 @@ impl Viewer {
     }
 
     fn render_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tabs = Tab::ALL.into_iter().map(|(tab, command, name)| {
+        let requests = has_requests(&self.state.profile);
+        let tabs = Tab::ALL.into_iter().filter(|(tab, ..)| *tab != Tab::NetworkChart || requests);
+        let tabs = tabs.map(|(tab, command, name)| {
             let chosen = tab == self.tab;
             let line = if chosen { theme.accent } else { gpui::transparent_black() };
             let (hover, hover_line) = (theme.tab_hover, theme.tab_hover_line);
@@ -1340,6 +1363,7 @@ impl Render for Viewer {
                                 Tab::FlameGraph | Tab::StackChart => self.render_graph(theme, cx),
                                 Tab::MarkerChart => self.render_marker_chart(theme, cx),
                                 Tab::MarkerTable => self.render_marker_table(theme, window, cx),
+                                Tab::NetworkChart => self.render_network_chart(theme, cx),
                             })
                             .children(self.render_source(theme, window, cx)),
                     )

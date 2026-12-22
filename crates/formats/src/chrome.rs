@@ -468,6 +468,7 @@ fn read_trace(trace: Trace) -> Result<Option<Profile>> {
                     start,
                     end,
                     details,
+                    phases: Vec::new(),
                 };
                 if event.ph == "B" {
                     open.entry(key.clone()).or_default().push(markers.len());

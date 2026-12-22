@@ -386,9 +386,42 @@ fn pauses_are_garbage_collections() {
         start,
         end: Some(end),
         details: None,
+        phases: Vec::new(),
     };
     p.markers = vec![gc(0.5, 1.5), Marker { kind: MarkerKind::User, ..gc(2.0, 3.0) }];
     assert_eq!(pauses(&p, &(0.0..4.0), 4), [0.5, 0.5, 0.0, 0.0]);
+}
+
+#[test]
+fn page_events() {
+    use crate::markers::{PageEvent, page_events};
+    let mut p = letters(&[&["a", "a"], &["a"]]);
+    let marker = |kind, thread, name: &str, start, end| Marker {
+        kind,
+        thread: Some(thread),
+        name: name.into(),
+        start,
+        end: Some(end),
+        details: None,
+        phases: Vec::new(),
+    };
+    let user = MarkerKind::User;
+    p.markers = vec![
+        marker(user, 0, "FirstContentfulPaint", 0.0, 2.5),
+        marker(user, 0, "Load", 3.0, 3.5),
+        marker(user, 0, "DOMContentLoaded", 2.0, 2.1),
+        marker(user, 1, "Load", 1.0, 1.5),
+        marker(user, 0, "Other", 1.0, 1.5),
+    ];
+    // Only of threads that made requests.
+    assert_eq!(page_events(&p, &[0, 1]), []);
+    p.markers.push(marker(MarkerKind::Network, 0, "Load 1: x.org", 0.0, 1.0));
+    let events = [
+        (2.0, PageEvent::DomContentLoaded),
+        (2.5, PageEvent::FirstContentfulPaint),
+        (3.0, PageEvent::Load),
+    ];
+    assert_eq!(page_events(&p, &[0]), events);
 }
 
 #[test]

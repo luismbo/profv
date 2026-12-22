@@ -456,6 +456,9 @@ impl App {
                     self.place = Place::MarkerTable;
                 }
             }
+            Command::NetworkChart => {
+                self.message = "The network chart is only in the window, of profv gui".into();
+            }
             Command::ZoomIntoBox => {
                 let span = self.stack.span();
                 let profile = &self.state.profile;

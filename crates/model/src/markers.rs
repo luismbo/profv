@@ -254,6 +254,51 @@ impl Markers {
     }
 }
 
+/// A moment in loading a page, as Firefox marks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEvent {
+    FirstContentfulPaint,
+    DomContentLoaded,
+    Load,
+}
+
+impl PageEvent {
+    pub fn name(self) -> &'static str {
+        match self {
+            PageEvent::FirstContentfulPaint => "First contentful paint",
+            PageEvent::DomContentLoaded => "DOMContentLoaded",
+            PageEvent::Load => "Load",
+        }
+    }
+}
+
+/// When pages loaded in `threads`, in order of time, if those threads made
+/// requests over the network.
+pub fn page_events(profile: &Profile, threads: &[usize]) -> Vec<(f64, PageEvent)> {
+    let ours = |marker: &Marker| marker.thread.is_some_and(|thread| threads.contains(&thread));
+    if !profile.markers.iter().any(|m| m.kind == MarkerKind::Network && ours(m)) {
+        return Vec::new();
+    }
+    let mut events = Vec::new();
+    for marker in profile.markers.iter().filter(|m| m.kind == MarkerKind::User && ours(m)) {
+        // Firefox marks how long it took for the first, and the time of the
+        // event handlers for the others.
+        let event = match marker.name.as_str() {
+            "FirstContentfulPaint" => PageEvent::FirstContentfulPaint,
+            "DOMContentLoaded" => PageEvent::DomContentLoaded,
+            "Load" => PageEvent::Load,
+            _ => continue,
+        };
+        let time = match event {
+            PageEvent::FirstContentfulPaint => marker.end.unwrap_or(marker.start),
+            _ => marker.start,
+        };
+        events.push((time, event));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    events
+}
+
 /// What to call `marker`: its name and details, or if only one is needed, the
 /// details, as its name is nearby.
 pub fn text(marker: &Marker, with_name: bool) -> String {

@@ -22,12 +22,13 @@ use anyhow::{Context, Result, bail};
 use model::text::bytes_text;
 use model::{
     CategoryId, Color, Counter, CounterKind, CounterUnit, Frame, Func, FuncId, Kind, Marker,
-    MarkerKind, Mode, Profile, Screenshot, StackId, Thread, Unit,
+    MarkerKind, Mode, Phase, PhaseKind, Profile, Screenshot, StackId, Thread, Unit,
 };
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::ops::Range;
 
 const VERSION: u32 = 79;
 
@@ -557,7 +558,8 @@ fn read_markers(
             }
             let thread = Some(thread);
             let (kind, start, end) = (MarkerKind::User, 0.0, Some(end));
-            result.push(Marker { kind, thread, name, start, end, details: None });
+            let phases = Vec::new();
+            result.push(Marker { kind, thread, name, start, end, details: None, phases });
             continue;
         }
         let Some(start) = start else { continue };
@@ -568,16 +570,19 @@ fn read_markers(
             let end = end.unwrap_or(start).max(start);
             if data["status"] == "STATUS_START" {
                 requests.insert(id, result.len());
-                let (thread, details) = (Some(thread), None);
+                let (thread, details, phases) = (Some(thread), None, Vec::new());
                 let kind = MarkerKind::Network;
-                result.push(Marker { kind, thread, name, start, end: None, details });
+                result.push(Marker { kind, thread, name, start, end: None, details, phases });
             } else if let Some(begun) = requests.remove(&id) {
-                result[begun].end = Some(end.max(result[begun].start));
-                result[begun].details = network_details(&data);
+                let request = &mut result[begun];
+                request.end = Some(end.max(request.start));
+                request.details = network_details(&data);
+                request.phases = network_phases(&data, request.start..end, base);
             } else {
                 let (thread, details) = (Some(thread), network_details(&data));
-                let kind = MarkerKind::Network;
-                result.push(Marker { kind, thread, name, start, end: Some(end), details });
+                let phases = network_phases(&data, start..end, base);
+                let (kind, end) = (MarkerKind::Network, Some(end));
+                result.push(Marker { kind, thread, name, start, end, details, phases });
             }
             continue;
         }
@@ -603,9 +608,42 @@ fn read_markers(
             start,
             end,
             details,
+            phases: Vec::new(),
         });
     }
     result
+}
+
+/// The parts of a request from `times`, as the end of it says, with each
+/// from the time when it began to the next that is known.
+fn network_phases(data: &Value, times: Range<f64>, base: f64) -> Vec<Phase> {
+    const STARTS: [&str; 10] = [
+        "startTime",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "connectStart",
+        "tcpConnectEnd",
+        "secureConnectionStart",
+        "connectEnd",
+        "requestStart",
+        "responseStart",
+        "responseEnd",
+    ];
+    // Those not known are 0, or missing.
+    let mut known: Vec<(PhaseKind, f64)> = vec![(PhaseKind::Queued, times.start)];
+    for (kind, key) in PhaseKind::ALL.into_iter().zip(STARTS).skip(1) {
+        let Some(time) = data[key].as_f64().filter(|&t| t > 0.0) else { continue };
+        let time = (time - base).clamp(times.start, times.end);
+        if time >= known.last().unwrap().1 {
+            known.push((kind, time));
+        }
+    }
+    if known.len() == 1 {
+        return Vec::new();
+    }
+    let ends = known.iter().skip(1).map(|&(_, time)| time).chain([times.end]);
+    let phases = known.iter().zip(ends).map(|(&(kind, start), end)| Phase { kind, start, end });
+    phases.filter(|phase| phase.end > phase.start).collect()
 }
 
 /// What the end of a request over the network says of it: its status, type,
@@ -1278,7 +1316,9 @@ mod tests {
                     {"type": "Network", "id": 2, "status": "STATUS_CANCEL"},
                     {"type": "Network", "id": 1, "status": "STATUS_STOP",
                      "responseStatus": 200, "contentType": "text/html", "count": 2500,
-                     "httpVersion": "h2", "cache": "Hit"},
+                     "httpVersion": "h2", "cache": "Hit", "startTime": 501,
+                     "domainLookupStart": 0, "requestStart": 501.5, "responseStart": 502,
+                     "responseEnd": 502.25},
                     {"type": "Network", "id": 3, "status": "STATUS_START"}]}"#,
             );
         let profile = read_ok(&text);
@@ -1295,6 +1335,17 @@ mod tests {
                 (network, "Load 1", 1.0, Some(2.5), Some("200, text/html, 2.5 kB, h2, cached")),
                 (network, "Load 2", 1.5, Some(2.0), Some("cancel")),
                 (network, "Load 3", 2.0, None, None),
+            ]
+        );
+        let phases = profile.markers.iter().find(|m| m.name == "Load 1").unwrap().phases.clone();
+        let phase = |kind, start, end| Phase { kind, start, end };
+        assert_eq!(
+            phases,
+            [
+                phase(PhaseKind::Queued, 1.0, 1.5),
+                phase(PhaseKind::Waiting, 1.5, 2.0),
+                phase(PhaseKind::Response, 2.0, 2.25),
+                phase(PhaseKind::AfterResponse, 2.25, 2.5),
             ]
         );
     }

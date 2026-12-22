@@ -118,15 +118,23 @@ eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
   starts scrolled to the thread shown first, as tracks of counters and
   screenshots may push it down. The CLI's `info` lists them; the TUI and
   exports leave them out.
-- Left out: network chart, JS tracer, uploading.
+- Left out: JS tracer, uploading.
 - Network: Firefox's requests, each two markers with an id, a start and an
   end (stop, cancel or redirect), are one marker of the `Network` kind, as
   in the Firefox Profiler, with what its end says of it: status, type,
   size, protocol, and whether it was cached. A thread that made some has a
   Network track after its own, with the requests in rows that they don't
   overlap in, drawn in 7 rows of 5 pixels as there; the mouse on one darkens
-  it and shows its marker's tooltip. Not yet: the network chart, and the
-  lines of page loads across it.
+  it and shows its marker's tooltip. Its parts (waiting, DNS, TCP, TLS, the
+  request and the response, named as there) are `Marker::phases`. The
+  GUI's Network tab, shown only if there are requests, is the network
+  chart: a row for each request of the threads and time selected, in order
+  of start, with its address cut from the left and a bar of its parts in
+  colors; keys and clicks select one and zoom into it as in the marker
+  views, and the marker filter applies. Across it and the Network track are
+  lines for First contentful paint, DOMContentLoaded and Load
+  (`markers::page_events`), with tooltips in the chart. The TUI only says
+  the chart is in the window.
 - Screenshots: Firefox's (`CompositorScreenshot` markers, whose data URLs
   hold JPEGs) are `Profile::screenshots`, not markers. The first track of
   the process that drew them has a band for each window above its graph,

@@ -10,6 +10,7 @@ pub enum Command {
     StackChart,
     MarkerChart,
     MarkerTable,
+    NetworkChart,
     ZoomIntoBox,
     ChartMarkers,
     ZoomIntoMarker,
@@ -93,6 +94,7 @@ pub enum Place {
     StackChart,
     MarkerChart,
     MarkerTable,
+    NetworkChart,
     Timeline,
     Source,
 }
@@ -137,6 +139,7 @@ pub const MAIN_MENU: &[Group] = &[
             item(&["4"], "stack chart", Command::StackChart),
             item(&["5"], "marker chart", Command::MarkerChart),
             item(&["6"], "marker table", Command::MarkerTable),
+            item(&["7"], "network chart", Command::NetworkChart),
             item(&["S"], "callers and callees", Command::Callers),
             item(&["0"], "timeline", Command::Timeline),
             item(&["o"], "go to timeline, or back", Command::OtherView),
@@ -264,6 +267,7 @@ pub const MAIN_MENU: &[Group] = &[
             MARKER_TIME[6],
         ],
     },
+    Group { title: "Network chart", place: Place::NetworkChart, items: &MARKER_TIME },
     Group {
         title: "Timeline",
         place: Place::Timeline,
@@ -338,6 +342,7 @@ mod tests {
             Place::StackChart,
             Place::MarkerChart,
             Place::MarkerTable,
+            Place::NetworkChart,
             Place::Timeline,
             Place::Source,
         ] {
