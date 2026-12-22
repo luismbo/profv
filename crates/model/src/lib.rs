@@ -247,6 +247,9 @@ pub enum MarkerKind {
     Gc,
     /// A request over the network, as of a page, from its start to its end.
     Network,
+    /// A message from a thread to another, often of another process, from
+    /// when it was sent to when it was received, as Firefox marks them.
+    Ipc,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -264,7 +267,8 @@ pub struct Marker {
     pub phases: Vec<Phase>,
 }
 
-/// A part of a request over the network, as Firefox records them.
+/// A part of a request over the network, or of a message to another thread,
+/// as Firefox records them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Phase {
     pub kind: PhaseKind,
@@ -284,10 +288,14 @@ pub enum PhaseKind {
     Waiting,
     Response,
     AfterResponse,
+    /// Those of messages.
+    SendThread,
+    Transfer,
+    Delivery,
 }
 
 impl PhaseKind {
-    /// In the order they happen.
+    /// Those of requests, in the order they happen.
     pub const ALL: [PhaseKind; 10] = [
         PhaseKind::Queued,
         PhaseKind::Dns,
@@ -314,6 +322,9 @@ impl PhaseKind {
             PhaseKind::Waiting => "HTTP request and waiting for response",
             PhaseKind::Response => "HTTP response",
             PhaseKind::AfterResponse => "Waiting to transmit the response",
+            PhaseKind::SendThread => "Send thread latency",
+            PhaseKind::Transfer => "IPC send duration",
+            PhaseKind::Delivery => "IPC recv latency",
         }
     }
 }

@@ -74,6 +74,7 @@ fn kind_name(kind: MarkerKind) -> &'static str {
         MarkerKind::Gc => "GC",
         MarkerKind::Trace => "Traced calls",
         MarkerKind::Network => "Network request",
+        MarkerKind::Ipc => "IPC message",
         MarkerKind::User => "Marked by the program",
     }
 }

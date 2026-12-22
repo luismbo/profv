@@ -524,6 +524,7 @@ fn read_markers(
     strings: &[String],
     schemas: &HashMap<&str, &Schema>,
     by_eprof: bool,
+    ipc: &mut Vec<IpcEnd>,
 ) -> Vec<Marker> {
     let mut result: Vec<Marker> = Vec::new();
     let mut open: HashMap<String, Vec<usize>> = HashMap::new();
@@ -563,6 +564,11 @@ fn read_markers(
             continue;
         }
         let Some(start) = start else { continue };
+        if data["type"] == "IPC" {
+            // Paired with those of other threads in `ipc_markers`.
+            ipc.push(IpcEnd { thread, time: start, data });
+            continue;
+        }
         if data["type"] == "Network" {
             // As the Firefox Profiler does, one from its start to its end,
             // with what its end says: it may have begun before profiling.
@@ -612,6 +618,104 @@ fn read_markers(
         });
     }
     result
+}
+
+/// What a thread marked of a message to another: when it sent or received
+/// it, or when it began or ended being sent.
+struct IpcEnd {
+    thread: usize,
+    time: f64,
+    data: Value,
+}
+
+/// A message, from what each side marked of it.
+#[derive(Default)]
+struct Message<'a> {
+    kind: &'a str,
+    sync: bool,
+    /// The threads that sent and received it, and when.
+    sent: Option<(usize, f64)>,
+    received: Option<(usize, f64)>,
+    /// When it began and ended being sent, as the sender's I/O marks.
+    transfer: [Option<f64>; 2],
+    /// The processes it went from and to.
+    pids: [&'a str; 2],
+}
+
+/// The messages that `ends` tell of, as a marker in each thread that sent
+/// or received one, from when it was sent to when it was received, with
+/// the parts in between, as the Firefox Profiler shows them.
+fn ipc_markers(ends: &[IpcEnd], threads: &[Thread]) -> Vec<Marker> {
+    let mut messages: Vec<Message> = Vec::new();
+    let mut known: HashMap<(&str, &str, i64, &str), usize> = HashMap::new();
+    for end in ends {
+        let data = &end.data;
+        let (Some(other), Some(pid)) =
+            (data["otherPid"].as_str(), threads[end.thread].pid.as_deref())
+        else {
+            continue;
+        };
+        let kind = data["messageType"].as_str().unwrap_or("?");
+        let sending = data["direction"] == "sending";
+        let pids = if sending { [pid, other] } else { [other, pid] };
+        let seqno = data["messageSeqno"].as_i64().unwrap_or(-1);
+        let index = *known.entry((pids[0], pids[1], seqno, kind)).or_insert_with(|| {
+            messages.push(Message { kind, pids, ..Message::default() });
+            messages.len() - 1
+        });
+        let message = &mut messages[index];
+        message.sync |= data["sync"].as_bool().unwrap_or(false);
+        let at = Some((end.thread, end.time));
+        match data["phase"].as_str() {
+            Some("transferStart") => message.transfer[0] = Some(end.time),
+            Some("transferEnd") => message.transfer[1] = Some(end.time),
+            _ if sending => message.sent = message.sent.or(at),
+            _ => message.received = message.received.or(at),
+        }
+    }
+    let mut markers = Vec::new();
+    for message in messages {
+        let steps = [
+            (PhaseKind::SendThread, message.sent.map(|(_, time)| time)),
+            (PhaseKind::Transfer, message.transfer[0]),
+            (PhaseKind::Delivery, message.transfer[1]),
+            (PhaseKind::Delivery, message.received.map(|(_, time)| time)),
+        ];
+        let mut times: Vec<(PhaseKind, f64)> = Vec::new();
+        for (kind, time) in steps {
+            let Some(time) = time else { continue };
+            if times.last().is_none_or(|last| last.1 <= time) {
+                times.push((kind, time));
+            }
+        }
+        let (Some(&(_, start)), Some(&(_, end))) = (times.first(), times.last()) else {
+            continue;
+        };
+        let phases = times.windows(2).map(|w| Phase { kind: w[0].0, start: w[0].1, end: w[1].1 });
+        let phases: Vec<_> = phases.filter(|phase| phase.end > phase.start).collect();
+        let name_of = |side: Option<(usize, f64)>, pid: &str| match side {
+            Some((thread, _)) => threads[thread].name.clone(),
+            None => format!("process {pid}"),
+        };
+        let sync = if message.sync { ", sync" } else { "" };
+        let sides = [
+            (message.sent, "IPC sent", "to", name_of(message.received, message.pids[1])),
+            (message.received, "IPC received", "from", name_of(message.sent, message.pids[0])),
+        ];
+        for (side, name, way, other) in sides {
+            let Some((thread, _)) = side else { continue };
+            markers.push(Marker {
+                kind: MarkerKind::Ipc,
+                thread: Some(thread),
+                name: name.into(),
+                start,
+                end: Some(end),
+                details: Some(format!("{} {way} {other}{sync}", message.kind)),
+                phases: phases.clone(),
+            });
+        }
+    }
+    markers
 }
 
 /// The parts of a request from `times`, as the end of it says, with each
@@ -893,6 +997,7 @@ fn convert(root: &Root) -> Result<Profile> {
     let by_eprof = context.kinds.is_some();
     let schemas: HashMap<&str, &Schema> =
         meta.marker_schema.iter().flatten().map(|schema| (schema.name.as_str(), schema)).collect();
+    let mut ipc = Vec::new();
 
     // Time counts from when profiling started, or from the first sample or
     // marker. The Firefox Profiler ignores the start without the end.
@@ -983,8 +1088,11 @@ fn convert(root: &Root) -> Result<Profile> {
             strings,
             &schemas,
             by_eprof,
+            &mut ipc,
         ));
     }
+    let messages = ipc_markers(&ipc, &builder.profile.threads);
+    builder.profile.markers.extend(messages);
     if by_eprof {
         // Those that stopped every thread are in all of them.
         let mut seen: Vec<Marker> = Vec::new();
@@ -1346,6 +1454,64 @@ mod tests {
                 phase(PhaseKind::Waiting, 1.5, 2.0),
                 phase(PhaseKind::Response, 2.0, 2.25),
                 phase(PhaseKind::AfterResponse, 2.25, 2.5),
+            ]
+        );
+    }
+
+    #[test]
+    fn ipc_messages() {
+        // Of the second thread, to itself and to a process not profiled.
+        let ipc = |time: f64, direction: &str, phase: &str, other: &str, seqno: i64| {
+            let kind = if seqno == 1 { "PX::Msg_A" } else { "PX::Msg_B" };
+            let data = format!(
+                r#"{{"type": "IPC", "startTime": {time}, "endTime": {time}, "otherPid": "{other}",
+                    "messageType": "{kind}", "messageSeqno": {seqno}, "direction": "{direction}",
+                    "phase": "{phase}", "sync": {}}}"#,
+                seqno == 1
+            );
+            (time, data)
+        };
+        let ends = [
+            ipc(501.0, "sending", "endpoint", "11", 1),
+            ipc(501.25, "sending", "transferStart", "11", 1),
+            ipc(501.5, "sending", "transferEnd", "11", 1),
+            ipc(502.0, "receiving", "endpoint", "11", 1),
+            ipc(503.0, "sending", "endpoint", "99", 2),
+        ];
+        let times: Vec<_> = ends.iter().map(|(time, _)| time.to_string()).collect();
+        let data: Vec<_> = ends.iter().map(|(_, data)| data.clone()).collect();
+        let markers = format!(
+            r#""markers": {{"length": 5, "name": [7, 7, 7, 7, 7], "startTime": [{}],
+                "endTime": [0, 0, 0, 0, 0], "phase": [0, 0, 0, 0, 0],
+                "category": [0, 0, 0, 0, 0], "data": [{}]}}"#,
+            times.join(", "),
+            data.join(", ")
+        );
+        let profile = read_ok(&NEW.replace(r#""markers": {"length": 0, "name": []}"#, &markers));
+        let messages: Vec<_> = profile
+            .markers
+            .iter()
+            .filter(|m| m.kind == MarkerKind::Ipc)
+            .map(|m| (&*m.name, m.start, m.end, m.details.as_deref().unwrap(), m.phases.len()))
+            .collect();
+        let (to_itself, received) =
+            ("PX::Msg_A to other (child 11), sync", "PX::Msg_A from other (child 11), sync");
+        assert_eq!(
+            messages,
+            [
+                ("IPC sent", 1.0, Some(2.0), to_itself, 3),
+                ("IPC received", 1.0, Some(2.0), received, 3),
+                ("IPC sent", 3.0, Some(3.0), "PX::Msg_B to process 99", 0),
+            ]
+        );
+        let phases = &profile.markers.iter().find(|m| m.kind == MarkerKind::Ipc).unwrap().phases;
+        let phase = |kind, start, end| Phase { kind, start, end };
+        assert_eq!(
+            *phases,
+            [
+                phase(PhaseKind::SendThread, 1.0, 1.25),
+                phase(PhaseKind::Transfer, 1.25, 1.5),
+                phase(PhaseKind::Delivery, 1.5, 2.0),
             ]
         );
     }

@@ -49,7 +49,8 @@ pub struct Track {
     pub thread: usize,
     /// That which it shows instead of a thread, from the profile's.
     pub counter: Option<usize>,
-    /// Or else the thread's requests over the network.
+    /// Or else the thread's requests over the network, or its messages to
+    /// other threads.
     requests: Option<Requests>,
     /// Whether it belongs to the process of a track above.
     local: bool,
@@ -104,8 +105,9 @@ fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
-/// The requests over the network of a thread.
+/// The requests over the network of a thread, or its messages.
 struct Requests {
+    kind: MarkerKind,
     /// In rows that they don't overlap in, each with its start, end and
     /// marker.
     rows: Vec<Vec<(f64, f64, usize)>>,
@@ -113,12 +115,13 @@ struct Requests {
     events: Vec<(f64, PageEvent)>,
 }
 
-/// The requests over the network of `thread`, if it made some.
-fn requests(profile: &Profile, thread: usize) -> Option<Requests> {
+/// The markers of `kind`, requests over the network or messages, of
+/// `thread`, if it has some.
+fn requests(profile: &Profile, thread: usize, kind: MarkerKind) -> Option<Requests> {
     let mut rows: Vec<Vec<(f64, f64, usize)>> = Vec::new();
     let markers = profile.markers.iter().enumerate();
     let mut requests: Vec<_> = markers
-        .filter(|(_, m)| m.kind == MarkerKind::Network && m.thread == Some(thread))
+        .filter(|(_, m)| m.kind == kind && m.thread == Some(thread))
         .map(|(i, m)| (m.start, m.end.unwrap_or(profile.range.end), i))
         .collect();
     requests.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -128,8 +131,11 @@ fn requests(profile: &Profile, thread: usize) -> Option<Requests> {
             None => rows.push(vec![request]),
         }
     }
-    let events = page_events(profile, &[thread]);
-    (!rows.is_empty()).then_some(Requests { rows, events })
+    let events = match kind {
+        MarkerKind::Network => page_events(profile, &[thread]),
+        _ => Vec::new(),
+    };
+    (!rows.is_empty()).then_some(Requests { kind, rows, events })
 }
 
 /// The threads of `profile`, each process together, starting with its main one.
@@ -168,18 +174,22 @@ pub fn tracks(profile: &Profile) -> Vec<Track> {
                 shots: Vec::new(),
                 hidden: false,
             });
-            if let Some(rows) = requests(profile, i) {
-                tracks.push(Track {
-                    thread: i,
-                    counter: None,
-                    requests: Some(rows),
-                    local: true,
-                    title: "Network".into(),
-                    details: None,
-                    markers: Vec::new(),
-                    shots: Vec::new(),
-                    hidden: false,
-                });
+            // As in the Firefox Profiler, those of messages are hidden at
+            // first, as there are many.
+            for (kind, title) in [(MarkerKind::Network, "Network"), (MarkerKind::Ipc, "IPC")] {
+                if let Some(requests) = requests(profile, i, kind) {
+                    tracks.push(Track {
+                        thread: i,
+                        counter: None,
+                        requests: Some(requests),
+                        local: true,
+                        title: title.into(),
+                        details: None,
+                        markers: Vec::new(),
+                        shots: Vec::new(),
+                        hidden: kind == MarkerKind::Ipc,
+                    });
+                }
             }
         }
         // Those of the process, after its threads.
@@ -958,6 +968,12 @@ impl Timeline {
         let full = self.full.clone();
         let hovered = self.mouse.and_then(|mouse| self.request_at(&full, mouse));
         let plot = self.plot();
+        let (color, hovered_color) = match requests.kind {
+            MarkerKind::Ipc => {
+                (theme.category(Color::Orange, false), theme.category(Color::Orange, true))
+            }
+            _ => (theme.request, theme.hovered_request),
+        };
         let mut later = None;
         for &(time, event) in &requests.events {
             if range.contains(&time) {
@@ -977,12 +993,12 @@ impl Timeline {
                     continue;
                 }
                 let round = Corners::all(px(REQUEST * 0.375));
-                window.paint_quad(fill(bar, theme.request).corner_radii(round));
+                window.paint_quad(fill(bar, color).corner_radii(round));
             }
         }
         if let Some(bar) = later {
             let round = Corners::all(px(REQUEST * 0.375));
-            window.paint_quad(fill(bar, theme.hovered_request).corner_radii(round));
+            window.paint_quad(fill(bar, hovered_color).corner_radii(round));
         }
     }
 

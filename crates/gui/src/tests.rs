@@ -909,6 +909,43 @@ fn network_requests() {
 }
 
 #[test]
+fn ipc_tracks() {
+    let mut p = profile();
+    p.markers.push(Marker {
+        kind: MarkerKind::Ipc,
+        thread: Some(1),
+        name: "IPC sent".into(),
+        start: 20.0,
+        end: Some(40.0),
+        details: Some("PX::Msg_A to other".into()),
+        phases: vec![model::Phase { kind: model::PhaseKind::Transfer, start: 20.0, end: 40.0 }],
+    });
+    let mut s = Screen::new(p, 1000.0, 600.0, false);
+    let tracks = s.read(|v| {
+        let tracks = &v.timeline.tracks;
+        tracks.iter().map(|t| (t.long_title(tracks), t.hidden)).collect::<Vec<_>>()
+    });
+    let track = |name: &str, hidden| (name.to_owned(), hidden);
+    let shown = [track("main", false), track("worker", false)];
+    assert_eq!(
+        tracks,
+        [shown[0].clone(), shown[1].clone(), track("IPC — worker", true), track("other", false)]
+    );
+    // Once shown, the mouse on a message tells of it.
+    let viewer = s.viewer.clone();
+    s.update(|_, cx| viewer.update(cx, |v, _| v.hide_track(2, false)));
+    let full = s.read(|v| v.state.profile.range.clone());
+    let at = s.in_track(2, 0.3) + point(px(0.0), px(4.0));
+    let found = s.read(|v| v.timeline.request_at(&full, at));
+    assert_eq!(found, Some(1));
+    s.go(at, false);
+    s.update(|window, cx| {
+        let theme = crate::theme::Theme::light();
+        viewer.update(cx, |v, _| assert!(v.render_tooltip(&theme, window).is_some()));
+    });
+}
+
+#[test]
 fn network_chart() {
     let mut s = screen();
     s.keys("7");
@@ -1148,6 +1185,30 @@ fn pictures() {
             let (top, x) = s.read(|v| (v.network.bounds.top(), v.network_x()));
             s.go(point(x(time), top + px(16.0 * row as f32 + 8.0)), false);
             s.picture(&directory.join("network-chart.png"));
+        }
+    }
+    let ipc = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.title() == "IPC"));
+    if let Some(track) = ipc {
+        // Messages to other threads, once their track is shown.
+        let mut s = Screen::new(shown(), 1280.0, 800.0, true);
+        let viewer = s.viewer.clone();
+        s.update(|_, cx| {
+            viewer.update(cx, |v, _| {
+                v.hide_track(track, false);
+                v.timeline.reveal = Some(track);
+            })
+        });
+        s.update(|_, _| ());
+        let full = s.read(|v| v.state.profile.range.clone());
+        let start = s.in_track(track, 0.0);
+        let found =
+            (300..1000).flat_map(|x| (0..8).map(move |row| (x, row))).find_map(|(x, row)| {
+                let at = point(start.x + px(x as f32), start.y + px(row as f32 * 5.0));
+                s.read(|v| v.timeline.request_at(&full, at)).map(|_| at)
+            });
+        if let Some(at) = found {
+            s.go(at, false);
+            s.picture(&directory.join("ipc.png"));
         }
     }
     let memory = s.read(|v| v.timeline.tracks.iter().rposition(|t| t.counter.is_some()));

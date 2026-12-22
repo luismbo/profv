@@ -936,6 +936,7 @@ fn marker_color(kind: model::MarkerKind) -> u8 {
         model::MarkerKind::Gc => 176,
         model::MarkerKind::Trace => 111,
         model::MarkerKind::Network => 75,
+        model::MarkerKind::Ipc => 180,
         model::MarkerKind::User => 114,
     }
 }

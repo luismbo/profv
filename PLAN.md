@@ -135,6 +135,16 @@ eprof's keys: `1` to `6` for views, `0` for the timeline, `?` for the menu and
   lines for First contentful paint, DOMContentLoaded and Load
   (`markers::page_events`), with tooltips in the chart. The TUI only says
   the chart is in the window.
+- IPC: Firefox's messages between threads, which each side marks apart
+  (the sender's endpoint, its I/O's transfer start and end, and the
+  recipient's endpoint), are paired by the processes, sequence number and
+  type of message, as the Firefox Profiler does. Each becomes a marker of
+  the `Ipc` kind in the thread that sent it ("IPC sent") and in that which
+  received it ("IPC received"), from sending to receiving, with the type
+  and the other side in its details ("process N" if it wasn't profiled)
+  and its parts as phases: send thread latency, IPC send duration and IPC
+  recv latency. A thread with some has an IPC track after its own, drawn
+  as the Network track is, and hidden at first, as there.
 - Screenshots: Firefox's (`CompositorScreenshot` markers, whose data URLs
   hold JPEGs) are `Profile::screenshots`, not markers. The first track of
   the process that drew them has a band for each window above its graph,
@@ -310,7 +320,7 @@ pinned, and code that uses it stays in the `gui` crate.
    `code_label` ("JavaScript", "Lisp"): `--only code|native` in the CLI,
    `J` in the TUI and GUI, and radio buttons in the GUI's settings bar.
    Not yet: Firefox's own format,
-   naming code with a symbol server, IPC tracks, threads grouped by process, allocations,
+   naming code with a symbol server, threads grouped by process, allocations,
    and transforms by category, own samples or markers.
 
 ## Risks
